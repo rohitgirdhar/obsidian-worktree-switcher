@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { resolveWorktreeVault, isHiddenPath, scanWorktreeVault, rebaseWorktreeVault, preserveDeletedWorktreeBuffers } = require('./main.js');
+const { resolveWorktreeVault, isHiddenPath, scanWorktreeVault, rebaseWorktreeVault, preserveDeletedWorktreeBuffers, worktreeSubtitle } = require('./main.js');
 
 function fixture(t) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'obsidian-worktree-switch-')));
@@ -286,6 +286,7 @@ test('a new linked worktree shows its creation age even when HEAD is two days ol
   const [main, linked] = plugin.store.state.worktrees;
   assert.equal(linked.head, main.head);
   assert.equal(linked.createdTs, created);
+  assert.equal(linked.commitSubject, 'base');
   view.patchPresence();
   assert.match(label.text, /^created (just now|\d+s ago)$/);
   assert.equal(label.title, 'last commit 2d ago');
@@ -615,6 +616,10 @@ test('main branch edits apply on blur or Enter, never while typing', async () =>
       callback({ setValue() { return this; }, onChange() { return this; } });
       return this;
     }
+    addDropdown(callback) {
+      callback({ addOptions() { return this; }, setValue() { return this; }, onChange() { return this; } });
+      return this;
+    }
   }
   const Plugin = pluginModule({ Setting });
   let saves = 0;
@@ -640,6 +645,52 @@ test('main branch edits apply on blur or Enter, never while typing', async () =>
   await field.blurPromise;
   assert.equal(plugin.settings.mainBranch, 'trunk');
   assert.equal(refreshes, 2);
+});
+
+test('worktree subtitle shows the chosen detail and rejects unknown settings', () => {
+  const row = { path: '/repos/.worktrees/t3-0e86b2b1', branch: 't3/label', commitSubject: 'Show branch labels' };
+  assert.equal(worktreeSubtitle(row, 'commit'), 'Show branch labels');
+  assert.equal(worktreeSubtitle(row, 'folder'), 't3-0e86b2b1');
+  assert.equal(worktreeSubtitle(row, 'path'), '/repos/.worktrees/t3-0e86b2b1');
+  assert.equal(worktreeSubtitle(row, 'none'), null);
+  assert.equal(worktreeSubtitle({ ...row, commitSubject: '' }, 'commit'), null);
+  assert.throws(() => worktreeSubtitle(row, 'branch'), /Unknown worktree subtitle/);
+});
+
+test('the subtitle setting saves and redraws panels without a Git refresh', async () => {
+  let dropdown;
+  class Setting {
+    setName(name) { this.name = name; return this; }
+    setDesc() { return this; }
+    addText(callback) {
+      callback({ setPlaceholder() { return this; }, setValue() { return this; }, onChange() { return this; },
+        getValue() { return ''; }, inputEl: {} });
+      return this;
+    }
+    addToggle(callback) { callback({ setValue() { return this; }, onChange() { return this; } }); return this; }
+    addDropdown(callback) {
+      const field = { addOptions(options) { this.options = options; return this; },
+        setValue(value) { this.value = value; return this; }, onChange(fn) { this.change = fn; return this; } };
+      if (this.name === 'Worktree subtitle') dropdown = field;
+      callback(field);
+      return this;
+    }
+  }
+  const Plugin = pluginModule({ Setting });
+  const events = [];
+  let saves = 0;
+  const plugin = { settings: { repoPath: '', mainBranch: '', showHiddenFiles: false, subtitle: 'commit' },
+    registerDomEvent() {}, async saveData() { saves++; },
+    store: { async refresh() { throw new Error('no Git refresh expected'); }, trigger(...args) { events.push(args); } } };
+  const tab = new Plugin.SettingTab({}, plugin);
+  tab.containerEl = { empty() {} };
+  tab.display();
+  assert.deepEqual(Object.keys(dropdown.options), ['commit', 'folder', 'path', 'none']);
+  assert.equal(dropdown.value, 'commit');
+  await dropdown.change('folder');
+  assert.equal(plugin.settings.subtitle, 'folder');
+  assert.equal(saves, 1);
+  assert.deepEqual(events, [['change', null]]);
 });
 
 async function tabSwitchFixture(t, overrides = {}) {

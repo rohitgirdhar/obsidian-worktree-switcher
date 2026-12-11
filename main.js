@@ -348,11 +348,27 @@ function isHiddenPath(file) {
   return file.split('/').some((part) => part.startsWith('.'));
 }
 
+const SUBTITLE_MODES = {
+  commit: 'Last commit message',
+  folder: 'Folder name',
+  path: 'Full folder path',
+  none: 'Nothing',
+};
+
+// The grey line under a worktree's branch name. Null means no line.
+function worktreeSubtitle(row, mode) {
+  invariant(Object.hasOwn(SUBTITLE_MODES, mode), `Unknown worktree subtitle setting: ${mode}`);
+  if (mode === 'none') return null;
+  if (mode === 'path') return row.path;
+  if (mode === 'folder') return path.basename(row.path);
+  return row.commitSubject || null;
+}
+
 if (!obsidian) {
   module.exports = {
     git, parseNameStatus, parseStatusZ, unionChanges, readWorktreeFile,
     resolveWorktreeVault, isHiddenPath, preserveDeletedWorktreeBuffers,
-    scanWorktreeVault, rebaseWorktreeVault,
+    scanWorktreeVault, rebaseWorktreeVault, worktreeSubtitle,
   };
   return;
 }
@@ -387,7 +403,7 @@ class WorktreeStore extends Events {
     this.lastError = null;
     this.repositoryPath = null;
     this.baseShaCache = new Map(); // `${wtHead}:${mainHead}` -> merge-base sha
-    this.commitTimeCache = new Map(); // headSha -> commit time ms
+    this.commitInfoCache = new Map(); // headSha -> { ts: commit time ms, subject }
   }
 
   repoPath() {
@@ -453,13 +469,18 @@ class WorktreeStore extends Events {
           const diff = parseNameStatus(await git(wt.path, ['diff', '--name-status', '-z', diffTarget]));
           const changes = unionChanges(diff, parseUntracked(status))
             .filter((change) => this.plugin.settings.showHiddenFiles || !isHiddenPath(change.path));
-          if (!this.commitTimeCache.has(wt.head)) {
-            const ct = parseInt((await git(wt.path, ['log', '-1', '--format=%ct', wt.head])).trim(), 10);
-            this.commitTimeCache.set(wt.head, Number.isFinite(ct) ? ct * 1000 : null);
+          if (!this.commitInfoCache.has(wt.head)) {
+            const out = await git(wt.path, ['log', '-1', '--format=%ct%x00%s', wt.head]);
+            const sep = out.indexOf('\0');
+            invariant(sep > 0, `Unexpected git log output for ${wt.head}.`);
+            const ct = parseInt(out.slice(0, sep), 10);
+            this.commitInfoCache.set(wt.head, { ts: Number.isFinite(ct) ? ct * 1000 : null, subject: out.slice(sep + 1).trim() });
           }
+          const commit = this.commitInfoCache.get(wt.head);
           rows.push({
             ...wt, isMain, changes, diffTarget,
-            commitTs: this.commitTimeCache.get(wt.head),
+            commitTs: commit.ts,
+            commitSubject: commit.subject,
             createdTs: isMain ? null : await linkedWorktreeCreationTime(wt.path),
             slice: JSON.stringify([wt.head, wt.branch, changes, diffTarget]),
           });
@@ -583,16 +604,25 @@ class WorktreeView extends ItemView {
     head.createSpan({ cls: 'worktree-chevron', text: this.expandedPaths.has(row.path) ? '▾' : '▸' });
     const label = row.bare ? '(bare)' : row.branch || `(detached @ ${(row.head || '').slice(0, 8)})`;
     const branchEl = head.createSpan({ cls: 'worktree-view-branch', text: row.locked ? `${label} [locked]` : label });
-    branchEl.setAttribute('title', branchEl.textContent);
+    branchEl.setAttribute('title', `${branchEl.textContent}\n${row.path}`);
     const folderBtn = head.createEl('button', { cls: 'clickable-icon worktree-icon-button', attr: { title: 'Reveal in system file explorer' } });
     setIcon(folderBtn, 'folder-open');
     folderBtn.setAttribute('aria-label', 'Reveal in system file explorer');
     folderBtn.onclick = (ev) => { ev.stopPropagation(); require('electron').shell.openPath(row.path); };
-    const pathEl = rowEl.createDiv({ cls: 'worktree-view-meta' });
-    pathEl.setAttribute('title', row.path);
-    const directoryName = path.basename(row.path);
-    pathEl.createSpan({ cls: 'worktree-path-parent', text: row.path.slice(0, row.path.length - directoryName.length) });
-    pathEl.createSpan({ cls: 'worktree-path-name', text: directoryName });
+    const mode = this.plugin.settings.subtitle;
+    const subtitle = worktreeSubtitle(row, mode);
+    if (subtitle != null) {
+      const subtitleEl = rowEl.createDiv({ cls: 'worktree-view-meta' });
+      subtitleEl.setAttribute('title', mode === 'commit' ? `${subtitle}\n${row.path}` : row.path);
+      if (mode === 'path') {
+        // Keep the folder name visible when a long parent path is truncated.
+        const directoryName = path.basename(row.path);
+        subtitleEl.createSpan({ cls: 'worktree-path-parent', text: row.path.slice(0, row.path.length - directoryName.length) });
+        subtitleEl.createSpan({ cls: 'worktree-path-name', text: directoryName });
+      } else {
+        subtitleEl.createSpan({ cls: 'worktree-path-parent', text: subtitle });
+      }
+    }
     const actions = rowEl.createDiv({ cls: 'worktree-view-actions' });
     if (!row.bare) {
       const switchBtn = actions.createEl('button', { cls: 'clickable-icon worktree-icon-button worktree-switch-button' });
@@ -788,7 +818,7 @@ class WorktreeSettingTab extends PluginSettingTab {
             this.plugin.settings.repoPath = value.trim();
             this.plugin.store.repositoryPath = null;
             this.plugin.store.baseShaCache.clear();
-            this.plugin.store.commitTimeCache.clear();
+            this.plugin.store.commitInfoCache.clear();
             await this.plugin.saveData(this.plugin.settings);
             await this.plugin.store.refresh();
           })
@@ -808,6 +838,14 @@ class WorktreeSettingTab extends PluginSettingTab {
           if (event.key === 'Enter') text.inputEl.blur();
         });
       });
+    new Setting(this.containerEl)
+      .setName('Worktree subtitle')
+      .setDesc('What to show under each worktree\'s branch name in the switcher panel and picker. Hover a branch name to see its folder path.')
+      .addDropdown((dropdown) => dropdown.addOptions(SUBTITLE_MODES).setValue(this.plugin.settings.subtitle).onChange(async (value) => {
+        this.plugin.settings.subtitle = value;
+        await this.plugin.saveData(this.plugin.settings);
+        this.plugin.store.trigger('change', null); // Rebuild open panels; Git state is unchanged.
+      }));
     new Setting(this.containerEl)
       .setName('Show hidden files')
       .setDesc('Include dotfiles and hidden folders, including vault settings, in changed-file lists.')
@@ -829,12 +867,13 @@ class WorktreePicker extends SuggestModal {
 
   getSuggestions(query) {
     const q = query.toLowerCase();
-    return this.rows.filter((row) => `${row.branch || ''} ${row.path}`.toLowerCase().includes(q));
+    return this.rows.filter((row) => `${row.branch || ''} ${row.path} ${row.commitSubject || ''}`.toLowerCase().includes(q));
   }
 
   renderSuggestion(row, el) {
     el.createDiv({ text: `${row.branch || 'Detached HEAD'}${row.path === this.plugin.currentWorktreePath ? ' · Current' : ''}` });
-    el.createDiv({ cls: 'worktree-view-meta', text: row.path });
+    const subtitle = worktreeSubtitle(row, this.plugin.settings.subtitle);
+    if (subtitle != null) el.createDiv({ cls: 'worktree-view-meta', text: subtitle });
   }
 
   onChooseSuggestion(row) {
@@ -846,7 +885,8 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
   async onload() {
     this.unloaded = false;
     addIcon(ICON_ID, ICON_SVG);
-    this.settings = Object.assign({ repoPath: '', mainBranch: '', showHiddenFiles: false }, await this.loadData());
+    this.settings = Object.assign({ repoPath: '', mainBranch: '', showHiddenFiles: false, subtitle: 'commit' }, await this.loadData());
+    if (!Object.hasOwn(SUBTITLE_MODES, this.settings.subtitle)) this.settings.subtitle = 'commit';
     this.switching = false;
     this.tabSnapshot = null;
     this.registerDomEvent(document, 'keydown', (event) => {
