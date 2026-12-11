@@ -42,12 +42,14 @@ the Worktree Switcher ribbon icon. Click a worktree's two-arrow icon to switch; 
 marks the current worktree. The panel picker and status-bar picker also switch.
 Expand a row to open its changed-file diff or Markdown preview.
 
-Each row shows the worktree's branch name. The grey line under it shows the
-worktree's most-changed file by default: the changed file with the most added
-plus deleted lines, compared the same way as the change list. Untracked files
-count every line as added. Change **Worktree subtitle** in plugin settings to
-show the last commit message, the folder name, the full folder path, or nothing.
-Hover a branch name to see its folder path.
+Each row shows the worktree's branch name in bold and its folder path in grey.
+**Worktree title** and **Worktree subtitle** in plugin settings change either
+line to the branch name, the most-changed file, the last commit message, the
+folder name, or the full folder path. The subtitle can also be hidden. The
+most-changed file is the changed file with the most added plus deleted lines,
+compared the same way as the change list; untracked files count every line as
+added. A title with nothing to show falls back to the branch name. Hover either
+line to see the folder path.
 
 Notes and the file tree change in place. Settings and plugins stay in the vault
 you originally opened. Normal edits write to the worktree you are viewing.
