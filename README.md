@@ -5,7 +5,7 @@
 Switch Obsidian's notes and file tree between Git worktrees in the same window.
 Inspect changed files, read diffs, and preview Markdown.
 
-[Download 0.0.7](https://github.com/rohitgirdhar/obsidian-worktree-switcher/releases/tag/0.0.7)
+[Download 0.0.8](https://github.com/rohitgirdhar/obsidian-worktree-switcher/releases/tag/0.0.8)
 
 ![Animated demo: create a worktree, edit hello.md, and switch Obsidian in the same window](assets/demo.gif)
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.8, 2026-12-11
+
+Add Worktree title and Worktree subtitle settings to choose what each
+worktree row shows: branch name, most-changed file, last commit message,
+folder name, or full folder path. The subtitle can also be hidden. Defaults
+stay branch name and full path. Linked worktree rows now show when the
+checkout was created, with the last commit age on hover.
+
 ## 0.0.7, 2026-10-27
 
 Refresh matching Markdown notes in their existing editors during worktree
