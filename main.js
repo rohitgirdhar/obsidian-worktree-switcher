@@ -471,38 +471,51 @@ class WorktreeStore extends Events {
   }
 
   // Returns the changes with `lines` = added + deleted lines. Untracked files
-  // have no diff, so every line counts as added; binary files count as 0.
-  async countChangedLines(worktree, diffTarget, changes, seen) {
+  // have no diff, so every line counts as added; binary files count as 0 and
+  // symlinks as 1, as in Git. `keep` applies the hidden-file setting.
+  async countChangedLines(worktree, diffTarget, changes, seen, keep) {
     const diffLines = parseNumstat(await git(worktree, ['diff', '--numstat', '-z', diffTarget]));
     const counted = [];
     for (const change of changes) {
       if (change.status !== '?') {
-        invariant(diffLines.has(change.path), `Git numstat is missing ${change.path}.`);
-        counted.push({ ...change, lines: diffLines.get(change.path) });
+        // Name-status can list a path with no line diff, e.g. a rewrite that
+        // only changes line endings Git normalizes. Malformed output still throws.
+        counted.push({ ...change, lines: diffLines.get(change.path) ?? 0 });
         continue;
       }
-      const file = path.join(worktree, change.path);
-      let stat;
-      try { stat = await fs.promises.stat(file); } catch (error) {
-        if (error.code === 'ENOENT') continue; // Deleted between git status and now.
-        throw error;
+      // Git status collapses a new folder to `dir/`; score the files inside it.
+      const files = change.path.endsWith('/')
+        ? parseUntracked(await git(worktree, ['status', '--porcelain', '-z', '--untracked-files=all', '--', change.path]))
+          .map((entry) => entry.path).filter(keep)
+        : [change.path];
+      for (const file of files) {
+        const lines = await this.untrackedLines(path.join(worktree, file), seen);
+        if (lines != null) counted.push({ status: '?', path: file, lines });
       }
-      const key = `${file}:${stat.mtimeMs}:${stat.size}`;
-      seen.add(key);
-      if (!this.untrackedLineCache.has(key)) {
-        let lines = 0;
-        if (stat.isFile() && stat.size <= UNTRACKED_COUNT_LIMIT) {
-          const data = await fs.promises.readFile(file);
-          if (!data.subarray(0, 8000).includes(0)) { // Git's binary test.
-            for (const byte of data) if (byte === 10) lines++;
-            if (data.length && data[data.length - 1] !== 10) lines++;
-          }
-        }
-        this.untrackedLineCache.set(key, lines);
-      }
-      counted.push({ ...change, lines: this.untrackedLineCache.get(key) });
     }
     return counted;
+  }
+
+  async untrackedLines(file, seen) {
+    let stat;
+    try { stat = await fs.promises.lstat(file); } catch (error) {
+      if (error.code === 'ENOENT') return null; // Deleted between git status and now.
+      throw error;
+    }
+    if (stat.isSymbolicLink()) return 1; // Never read through a link.
+    if (!stat.isFile() || stat.size > UNTRACKED_COUNT_LIMIT) return 0;
+    const key = `${file}:${stat.mtimeMs}:${stat.size}`;
+    seen.add(key);
+    if (!this.untrackedLineCache.has(key)) {
+      const data = await fs.promises.readFile(file);
+      let lines = 0;
+      if (!data.subarray(0, 8000).includes(0)) { // Git's binary test.
+        for (const byte of data) if (byte === 10) lines++;
+        if (data.length && data[data.length - 1] !== 10) lines++;
+      }
+      this.untrackedLineCache.set(key, lines);
+    }
+    return this.untrackedLineCache.get(key);
   }
 
   // The plugin holds one subscription to detect deletion, even with no panel.
@@ -566,7 +579,8 @@ class WorktreeStore extends Events {
             .filter((change) => this.plugin.settings.showHiddenFiles || !isHiddenPath(change.path));
           // Only the most-changed-file option needs line counts.
           const largest = needsLineCounts(this.plugin.settings)
-            ? largestChange(await this.countChangedLines(wt.path, diffTarget, changes, untrackedSeen)) : null;
+            ? largestChange(await this.countChangedLines(wt.path, diffTarget, changes, untrackedSeen,
+              (file) => this.plugin.settings.showHiddenFiles || !isHiddenPath(file))) : null;
           if (!this.commitInfoCache.has(wt.head)) {
             const out = await git(wt.path, ['log', '-1', '--format=%ct%x00%s', wt.head]);
             const sep = out.indexOf('\0');
@@ -703,7 +717,7 @@ class WorktreeView extends ItemView {
     const head = rowEl.createDiv({ cls: 'worktree-view-row' });
     head.createSpan({ cls: 'worktree-chevron', text: this.expandedPaths.has(row.path) ? '▾' : '▸' });
     const label = branchLabel(row);
-    const titleMode = row.bare ? 'branch' : this.plugin.settings.title;
+    const titleMode = this.plugin.settings.title;
     const title = worktreeTitle(row, titleMode);
     const titleEl = head.createSpan({ cls: 'worktree-view-branch', text: row.locked ? `${title} [locked]` : title });
     titleEl.setAttribute('title', worktreeLineHover(row, titleMode, titleEl.textContent));
@@ -979,6 +993,7 @@ class WorktreePicker extends SuggestModal {
   }
 
   renderSuggestion(row, el) {
+    el.setAttribute('title', row.path);
     el.createDiv({ text: `${worktreeTitle(row, this.plugin.settings.title)}${row.path === this.plugin.currentWorktreePath ? ' · Current' : ''}` });
     const subtitle = worktreeLine(row, this.plugin.settings.subtitle);
     if (subtitle != null) el.createDiv({ cls: 'worktree-view-meta', text: subtitle });

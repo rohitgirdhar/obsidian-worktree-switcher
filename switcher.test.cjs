@@ -664,6 +664,29 @@ test('worktree title and subtitle show the chosen detail and reject unknown sett
   assert.equal(worktreeTitle(row, 'largest'), 'Big note.md');
   assert.equal(worktreeTitle({ ...row, largestChange: null }, 'largest'), 't3/label');
   assert.throws(() => worktreeTitle(row, 'none'), /Unknown worktree title/);
+  const bare = { path: '/repos/project.git', bare: true };
+  assert.equal(worktreeTitle(bare, 'folder'), 'project.git', 'bare rows follow the title setting');
+  assert.equal(worktreeTitle(bare, 'commit'), '(bare)');
+});
+
+test('a path that name-status lists without a line diff counts as zero lines', async (t) => {
+  const f = fixture(t);
+  const git = (...args) => execFileSync('git', ['-C', f.sourceWorktree, ...args], { encoding: 'utf8', stdio: 'pipe' });
+  git('init', '-b', 'main');
+  git('config', 'diff.autoRefreshIndex', 'false');
+  fs.writeFileSync(path.join(f.sourceWorktree, '.gitattributes'), '* text\n');
+  fs.writeFileSync(path.join(f.sourceVault, 'base.md'), 'one\ntwo\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'base');
+  fs.writeFileSync(path.join(f.sourceVault, 'base.md'), 'one\r\ntwo\r\n'); // Only line endings change.
+  const { Store } = pluginModule();
+  const plugin = { settings: { repoPath: f.sourceWorktree, title: 'largest', subtitle: 'path' }, updateWorktreeStatus() {} };
+  plugin.store = new Store(plugin);
+  await plugin.store.refresh();
+  assert.equal(plugin.store.lastError, null);
+  const main = plugin.store.state.worktrees[0];
+  assert.ok(main.changes.some((change) => change.path === 'Notes/base.md'), 'name-status lists the file');
+  assert.deepEqual({ ...main.largestChange }, { status: 'M', path: 'Notes/base.md', lines: 0 });
 });
 
 test('numstat parsing counts renames, spaces and binary files', () => {
@@ -703,6 +726,25 @@ test('most-changed file compares tracked diffs and untracked notes in a real wor
   await plugin.store.refresh();
   const grown = plugin.store.state.worktrees.find((row) => row.branch === 'feature');
   assert.deepEqual({ ...grown.largestChange }, { status: '?', path: 'Notes/draft note.md', lines: 9 });
+
+  // Git status shows a new folder as `Notes/New/`; its files still compete.
+  fs.mkdirSync(path.join(f.targetVault, 'New', 'Deep'), { recursive: true });
+  fs.writeFileSync(path.join(f.targetVault, 'New', 'Deep', 'big.md'), 'y\n'.repeat(12));
+  fs.writeFileSync(path.join(f.targetVault, 'New', '.hidden.md'), 'h\n'.repeat(50)); // hidden files stay out
+  await plugin.store.refresh();
+  assert.equal(plugin.store.lastError, null);
+  const nested = plugin.store.state.worktrees.find((row) => row.branch === 'feature');
+  assert.ok(nested.changes.some((change) => change.path === 'Notes/New/'), 'the change list keeps the folder entry');
+  assert.deepEqual({ ...nested.largestChange }, { status: '?', path: 'Notes/New/Deep/big.md', lines: 12 });
+
+  // An untracked symlink counts as one line; its target is never read.
+  const outside = path.join(f.dir, 'outside.md');
+  fs.writeFileSync(outside, 'z\n'.repeat(100));
+  fs.symlinkSync(outside, path.join(f.targetVault, 'link.md'));
+  await plugin.store.refresh();
+  assert.equal(plugin.store.state.worktrees.find((row) => row.branch === 'feature').largestChange.path, 'Notes/New/Deep/big.md');
+  fs.rmSync(path.join(f.targetVault, 'New'), { recursive: true });
+  fs.rmSync(path.join(f.targetVault, 'link.md'));
 
   Object.assign(plugin.settings, { title: 'largest', subtitle: 'path' }); // The title option needs counts too.
   await plugin.store.refresh();
