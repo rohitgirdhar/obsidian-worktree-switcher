@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { resolveWorktreeVault, isHiddenPath, scanWorktreeVault, rebaseWorktreeVault, preserveDeletedWorktreeBuffers, worktreeSubtitle, parseNumstat, largestChange } = require('./main.js');
+const { resolveWorktreeVault, isHiddenPath, scanWorktreeVault, rebaseWorktreeVault, preserveDeletedWorktreeBuffers, worktreeLine, worktreeTitle, parseNumstat, largestChange } = require('./main.js');
 
 function fixture(t) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'obsidian-worktree-switch-')));
@@ -647,17 +647,23 @@ test('main branch edits apply on blur or Enter, never while typing', async () =>
   assert.equal(refreshes, 2);
 });
 
-test('worktree subtitle shows the chosen detail and rejects unknown settings', () => {
-  const row = { path: '/repos/.worktrees/t3-0e86b2b1', branch: 't3/label', commitSubject: 'Show branch labels',
+test('worktree title and subtitle show the chosen detail and reject unknown settings', () => {
+  const row = { path: '/repos/.worktrees/t3-0e86b2b1', branch: 't3/label', head: 'abcdef0123', commitSubject: 'Show branch labels',
     largestChange: { status: 'M', path: 'Papers/Big note.md', lines: 40 } };
-  assert.equal(worktreeSubtitle(row, 'largest'), 'Big note.md');
-  assert.equal(worktreeSubtitle({ ...row, largestChange: null }, 'largest'), null);
-  assert.equal(worktreeSubtitle(row, 'commit'), 'Show branch labels');
-  assert.equal(worktreeSubtitle(row, 'folder'), 't3-0e86b2b1');
-  assert.equal(worktreeSubtitle(row, 'path'), '/repos/.worktrees/t3-0e86b2b1');
-  assert.equal(worktreeSubtitle(row, 'none'), null);
-  assert.equal(worktreeSubtitle({ ...row, commitSubject: '' }, 'commit'), null);
-  assert.throws(() => worktreeSubtitle(row, 'branch'), /Unknown worktree subtitle/);
+  assert.equal(worktreeLine(row, 'branch'), 't3/label');
+  assert.equal(worktreeLine({ ...row, branch: undefined }, 'branch'), '(detached @ abcdef01)');
+  assert.equal(worktreeLine(row, 'largest'), 'Big note.md');
+  assert.equal(worktreeLine({ ...row, largestChange: null }, 'largest'), null);
+  assert.equal(worktreeLine(row, 'commit'), 'Show branch labels');
+  assert.equal(worktreeLine(row, 'folder'), 't3-0e86b2b1');
+  assert.equal(worktreeLine(row, 'path'), '/repos/.worktrees/t3-0e86b2b1');
+  assert.equal(worktreeLine(row, 'none'), null);
+  assert.equal(worktreeLine({ ...row, commitSubject: '' }, 'commit'), null);
+  assert.throws(() => worktreeLine(row, 'size'), /Unknown worktree line/);
+  // The bold title falls back to the branch name instead of going blank.
+  assert.equal(worktreeTitle(row, 'largest'), 'Big note.md');
+  assert.equal(worktreeTitle({ ...row, largestChange: null }, 'largest'), 't3/label');
+  assert.throws(() => worktreeTitle(row, 'none'), /Unknown worktree title/);
 });
 
 test('numstat parsing counts renames, spaces and binary files', () => {
@@ -686,7 +692,7 @@ test('most-changed file compares tracked diffs and untracked notes in a real wor
   fs.writeFileSync(path.join(f.targetVault, 'note.md'), 'a\nb\nc\nd'); // 1 deleted + 4 added, uncommitted
   fs.writeFileSync(path.join(f.targetVault, 'draft note.md'), 'x\ny\nz\n'); // untracked, 3 lines
   const { Store } = pluginModule();
-  const plugin = { settings: { repoPath: f.sourceWorktree, subtitle: 'largest' }, updateWorktreeStatus() {} };
+  const plugin = { settings: { repoPath: f.sourceWorktree, title: 'branch', subtitle: 'largest' }, updateWorktreeStatus() {} };
   plugin.store = new Store(plugin);
   await plugin.store.refresh();
   assert.equal(plugin.store.lastError, null);
@@ -698,13 +704,17 @@ test('most-changed file compares tracked diffs and untracked notes in a real wor
   const grown = plugin.store.state.worktrees.find((row) => row.branch === 'feature');
   assert.deepEqual({ ...grown.largestChange }, { status: '?', path: 'Notes/draft note.md', lines: 9 });
 
-  plugin.settings.subtitle = 'commit';
+  Object.assign(plugin.settings, { title: 'largest', subtitle: 'path' }); // The title option needs counts too.
+  await plugin.store.refresh();
+  assert.equal(plugin.store.state.worktrees.find((row) => row.branch === 'feature').largestChange.path, 'Notes/draft note.md');
+
+  plugin.settings.title = 'commit';
   await plugin.store.refresh();
   assert.equal(plugin.store.state.worktrees.find((row) => row.branch === 'feature').largestChange, null);
 });
 
-test('the subtitle setting saves, redraws panels, and loads line counts only when needed', async () => {
-  let dropdown;
+test('title and subtitle settings save, redraw panels, and load line counts only when needed', async () => {
+  const dropdowns = {};
   class Setting {
     setName(name) { this.name = name; return this; }
     setDesc() { return this; }
@@ -717,7 +727,7 @@ test('the subtitle setting saves, redraws panels, and loads line counts only whe
     addDropdown(callback) {
       const field = { addOptions(options) { this.options = options; return this; },
         setValue(value) { this.value = value; return this; }, onChange(fn) { this.change = fn; return this; } };
-      if (this.name === 'Worktree subtitle') dropdown = field;
+      dropdowns[this.name] = field;
       callback(field);
       return this;
     }
@@ -726,20 +736,25 @@ test('the subtitle setting saves, redraws panels, and loads line counts only whe
   const events = [];
   let saves = 0;
   let refreshes = 0;
-  const plugin = { settings: { repoPath: '', mainBranch: '', showHiddenFiles: false, subtitle: 'commit' },
+  const plugin = { settings: { repoPath: '', mainBranch: '', showHiddenFiles: false, title: 'branch', subtitle: 'path' },
     registerDomEvent() {}, async saveData() { saves++; },
     store: { async refresh() { refreshes++; }, trigger(...args) { events.push(args); } } };
   const tab = new Plugin.SettingTab({}, plugin);
   tab.containerEl = { empty() {} };
   tab.display();
-  assert.deepEqual(Object.keys(dropdown.options), ['largest', 'commit', 'folder', 'path', 'none']);
-  assert.equal(dropdown.value, 'commit');
-  await dropdown.change('folder');
-  assert.equal(plugin.settings.subtitle, 'folder');
-  assert.equal(saves, 1);
-  assert.equal(refreshes, 0, 'switching between Git-free subtitles needs no Git query');
-  assert.deepEqual(events, [['change', null]]);
-  await dropdown.change('largest');
+  const title = dropdowns['Worktree title'];
+  const subtitle = dropdowns['Worktree subtitle'];
+  assert.deepEqual(Object.keys(title.options), ['branch', 'largest', 'commit', 'folder', 'path']);
+  assert.deepEqual(Object.keys(subtitle.options), ['branch', 'largest', 'commit', 'folder', 'path', 'none']);
+  assert.equal(title.value, 'branch');
+  assert.equal(subtitle.value, 'path');
+  await subtitle.change('folder');
+  await title.change('commit');
+  assert.deepEqual([plugin.settings.title, plugin.settings.subtitle], ['commit', 'folder']);
+  assert.equal(saves, 2);
+  assert.equal(refreshes, 0, 'options without line counts need no Git query');
+  assert.deepEqual(events, [['change', null], ['change', null]]);
+  await title.change('largest');
   assert.equal(refreshes, 1, 'line counts load on demand');
 });
 

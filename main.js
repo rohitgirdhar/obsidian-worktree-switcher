@@ -376,29 +376,56 @@ function isHiddenPath(file) {
   return file.split('/').some((part) => part.startsWith('.'));
 }
 
-const SUBTITLE_MODES = {
+// What each worktree row can show in its bold title and its grey subtitle.
+const TITLE_MODES = {
+  branch: 'Branch name',
   largest: 'Most-changed file',
   commit: 'Last commit message',
   folder: 'Folder name',
   path: 'Full folder path',
-  none: 'Nothing',
 };
+const SUBTITLE_MODES = { ...TITLE_MODES, none: 'Nothing' };
+const DEFAULT_TITLE = 'branch';
+const DEFAULT_SUBTITLE = 'path';
 
-// The grey line under a worktree's branch name. Null means no line.
-function worktreeSubtitle(row, mode) {
-  invariant(Object.hasOwn(SUBTITLE_MODES, mode), `Unknown worktree subtitle setting: ${mode}`);
+function needsLineCounts(settings) {
+  return settings.title === 'largest' || settings.subtitle === 'largest';
+}
+
+function branchLabel(row) {
+  return row.bare ? '(bare)' : row.branch || `(detached @ ${(row.head || '').slice(0, 8)})`;
+}
+
+// One line describing a worktree. Null means the chosen detail is empty,
+// for example a most-changed file in a worktree with no changes.
+function worktreeLine(row, mode) {
+  invariant(Object.hasOwn(SUBTITLE_MODES, mode), `Unknown worktree line setting: ${mode}`);
   if (mode === 'none') return null;
+  if (mode === 'branch') return branchLabel(row);
   if (mode === 'path') return row.path;
   if (mode === 'folder') return path.basename(row.path);
   if (mode === 'largest') return row.largestChange ? path.basename(row.largestChange.path) : null;
   return row.commitSubject || null;
 }
 
+// The bold line never goes blank; it falls back to the branch name.
+function worktreeTitle(row, mode) {
+  invariant(Object.hasOwn(TITLE_MODES, mode), `Unknown worktree title setting: ${mode}`);
+  return worktreeLine(row, mode) ?? branchLabel(row);
+}
+
+// Hover text for a line: the full detail it may abbreviate, then the folder path.
+function worktreeLineHover(row, mode, text) {
+  const detail = mode === 'largest' && row.largestChange
+    ? `${row.largestChange.path} (${row.largestChange.lines} lines changed)` : text;
+  return detail === row.path ? row.path : `${detail}\n${row.path}`;
+}
+
 if (!obsidian) {
   module.exports = {
     git, parseNameStatus, parseStatusZ, unionChanges, readWorktreeFile,
     resolveWorktreeVault, isHiddenPath, preserveDeletedWorktreeBuffers,
-    scanWorktreeVault, rebaseWorktreeVault, worktreeSubtitle, parseNumstat, largestChange,
+    scanWorktreeVault, rebaseWorktreeVault, worktreeLine, worktreeTitle, parseNumstat, largestChange,
   };
   return;
 }
@@ -537,8 +564,8 @@ class WorktreeStore extends Events {
           const diff = parseNameStatus(await git(wt.path, ['diff', '--name-status', '-z', diffTarget]));
           const changes = unionChanges(diff, parseUntracked(status))
             .filter((change) => this.plugin.settings.showHiddenFiles || !isHiddenPath(change.path));
-          // Only the most-changed-file subtitle needs line counts.
-          const largest = this.plugin.settings.subtitle === 'largest'
+          // Only the most-changed-file option needs line counts.
+          const largest = needsLineCounts(this.plugin.settings)
             ? largestChange(await this.countChangedLines(wt.path, diffTarget, changes, untrackedSeen)) : null;
           if (!this.commitInfoCache.has(wt.head)) {
             const out = await git(wt.path, ['log', '-1', '--format=%ct%x00%s', wt.head]);
@@ -675,20 +702,20 @@ class WorktreeView extends ItemView {
     rowEl.toggleClass('worktree-current', isCurrent);
     const head = rowEl.createDiv({ cls: 'worktree-view-row' });
     head.createSpan({ cls: 'worktree-chevron', text: this.expandedPaths.has(row.path) ? '▾' : '▸' });
-    const label = row.bare ? '(bare)' : row.branch || `(detached @ ${(row.head || '').slice(0, 8)})`;
-    const branchEl = head.createSpan({ cls: 'worktree-view-branch', text: row.locked ? `${label} [locked]` : label });
-    branchEl.setAttribute('title', `${branchEl.textContent}\n${row.path}`);
+    const label = branchLabel(row);
+    const titleMode = row.bare ? 'branch' : this.plugin.settings.title;
+    const title = worktreeTitle(row, titleMode);
+    const titleEl = head.createSpan({ cls: 'worktree-view-branch', text: row.locked ? `${title} [locked]` : title });
+    titleEl.setAttribute('title', worktreeLineHover(row, titleMode, titleEl.textContent));
     const folderBtn = head.createEl('button', { cls: 'clickable-icon worktree-icon-button', attr: { title: 'Reveal in system file explorer' } });
     setIcon(folderBtn, 'folder-open');
     folderBtn.setAttribute('aria-label', 'Reveal in system file explorer');
     folderBtn.onclick = (ev) => { ev.stopPropagation(); require('electron').shell.openPath(row.path); };
     const mode = this.plugin.settings.subtitle;
-    const subtitle = worktreeSubtitle(row, mode);
+    const subtitle = worktreeLine(row, mode);
     if (subtitle != null) {
       const subtitleEl = rowEl.createDiv({ cls: 'worktree-view-meta' });
-      const detail = mode === 'commit' ? subtitle
-        : mode === 'largest' ? `${row.largestChange.path} (${row.largestChange.lines} lines changed)` : null;
-      subtitleEl.setAttribute('title', detail ? `${detail}\n${row.path}` : row.path);
+      subtitleEl.setAttribute('title', worktreeLineHover(row, mode, subtitle));
       if (mode === 'path') {
         // Keep the folder name visible when a long parent path is truncated.
         const directoryName = path.basename(row.path);
@@ -913,15 +940,19 @@ class WorktreeSettingTab extends PluginSettingTab {
           if (event.key === 'Enter') text.inputEl.blur();
         });
       });
-    new Setting(this.containerEl)
-      .setName('Worktree subtitle')
-      .setDesc('What to show under each worktree\'s branch name in the switcher panel and picker. Hover a branch name to see its folder path.')
-      .addDropdown((dropdown) => dropdown.addOptions(SUBTITLE_MODES).setValue(this.plugin.settings.subtitle).onChange(async (value) => {
-        this.plugin.settings.subtitle = value;
+    const lineSetting = (key, name, desc, modes) => new Setting(this.containerEl)
+      .setName(name)
+      .setDesc(desc)
+      .addDropdown((dropdown) => dropdown.addOptions(modes).setValue(this.plugin.settings[key]).onChange(async (value) => {
+        this.plugin.settings[key] = value;
         await this.plugin.saveData(this.plugin.settings);
         this.plugin.store.trigger('change', null); // Rebuild open panels now.
-        if (value === 'largest') await this.plugin.store.refresh(); // Line counts load only for this mode.
+        if (value === 'largest') await this.plugin.store.refresh(); // Line counts load only for this option.
       }));
+    lineSetting('title', 'Worktree title',
+      'Bold line for each worktree in the switcher panel and picker. Falls back to the branch name when the choice is empty.', TITLE_MODES);
+    lineSetting('subtitle', 'Worktree subtitle',
+      'Grey line under each worktree\'s title. Hover either line to see the folder path.', SUBTITLE_MODES);
     new Setting(this.containerEl)
       .setName('Show hidden files')
       .setDesc('Include dotfiles and hidden folders, including vault settings, in changed-file lists.')
@@ -943,12 +974,13 @@ class WorktreePicker extends SuggestModal {
 
   getSuggestions(query) {
     const q = query.toLowerCase();
-    return this.rows.filter((row) => `${row.branch || ''} ${row.path} ${row.commitSubject || ''}`.toLowerCase().includes(q));
+    return this.rows.filter((row) => [row.branch, row.path, row.commitSubject, row.largestChange?.path]
+      .filter(Boolean).join(' ').toLowerCase().includes(q));
   }
 
   renderSuggestion(row, el) {
-    el.createDiv({ text: `${row.branch || 'Detached HEAD'}${row.path === this.plugin.currentWorktreePath ? ' · Current' : ''}` });
-    const subtitle = worktreeSubtitle(row, this.plugin.settings.subtitle);
+    el.createDiv({ text: `${worktreeTitle(row, this.plugin.settings.title)}${row.path === this.plugin.currentWorktreePath ? ' · Current' : ''}` });
+    const subtitle = worktreeLine(row, this.plugin.settings.subtitle);
     if (subtitle != null) el.createDiv({ cls: 'worktree-view-meta', text: subtitle });
   }
 
@@ -961,8 +993,10 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
   async onload() {
     this.unloaded = false;
     addIcon(ICON_ID, ICON_SVG);
-    this.settings = Object.assign({ repoPath: '', mainBranch: '', showHiddenFiles: false, subtitle: 'largest' }, await this.loadData());
-    if (!Object.hasOwn(SUBTITLE_MODES, this.settings.subtitle)) this.settings.subtitle = 'largest';
+    this.settings = Object.assign({ repoPath: '', mainBranch: '', showHiddenFiles: false,
+      title: DEFAULT_TITLE, subtitle: DEFAULT_SUBTITLE }, await this.loadData());
+    if (!Object.hasOwn(TITLE_MODES, this.settings.title)) this.settings.title = DEFAULT_TITLE;
+    if (!Object.hasOwn(SUBTITLE_MODES, this.settings.subtitle)) this.settings.subtitle = DEFAULT_SUBTITLE;
     this.switching = false;
     this.tabSnapshot = null;
     this.registerDomEvent(document, 'keydown', (event) => {
