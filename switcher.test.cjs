@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { resolveWorktreeVault, isHiddenPath, scanWorktreeVault, rebaseWorktreeVault, preserveDeletedWorktreeBuffers, worktreeSubtitle } = require('./main.js');
+const { resolveWorktreeVault, isHiddenPath, scanWorktreeVault, rebaseWorktreeVault, preserveDeletedWorktreeBuffers, worktreeSubtitle, parseNumstat, largestChange } = require('./main.js');
 
 function fixture(t) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'obsidian-worktree-switch-')));
@@ -648,7 +648,10 @@ test('main branch edits apply on blur or Enter, never while typing', async () =>
 });
 
 test('worktree subtitle shows the chosen detail and rejects unknown settings', () => {
-  const row = { path: '/repos/.worktrees/t3-0e86b2b1', branch: 't3/label', commitSubject: 'Show branch labels' };
+  const row = { path: '/repos/.worktrees/t3-0e86b2b1', branch: 't3/label', commitSubject: 'Show branch labels',
+    largestChange: { status: 'M', path: 'Papers/Big note.md', lines: 40 } };
+  assert.equal(worktreeSubtitle(row, 'largest'), 'Big note.md');
+  assert.equal(worktreeSubtitle({ ...row, largestChange: null }, 'largest'), null);
   assert.equal(worktreeSubtitle(row, 'commit'), 'Show branch labels');
   assert.equal(worktreeSubtitle(row, 'folder'), 't3-0e86b2b1');
   assert.equal(worktreeSubtitle(row, 'path'), '/repos/.worktrees/t3-0e86b2b1');
@@ -657,7 +660,50 @@ test('worktree subtitle shows the chosen detail and rejects unknown settings', (
   assert.throws(() => worktreeSubtitle(row, 'branch'), /Unknown worktree subtitle/);
 });
 
-test('the subtitle setting saves and redraws panels without a Git refresh', async () => {
+test('numstat parsing counts renames, spaces and binary files', () => {
+  const out = '3\t1\tnotes/a b.md\0-\t-\timg.png\0' + '2\t2\t\0old.md\0new.md\0';
+  assert.deepEqual([...parseNumstat(out)], [['notes/a b.md', 4], ['img.png', 0], ['new.md', 4]]);
+  assert.throws(() => parseNumstat('garbage\0'), /Unexpected git numstat/);
+  assert.throws(() => parseNumstat('1\t1\t\0old.md\0'), /ended inside a rename/);
+  assert.equal(largestChange([]), null);
+  assert.deepEqual(largestChange([{ path: 'b.md', lines: 5 }, { path: 'a.md', lines: 5 }, { path: 'c.md', lines: 2 }]),
+    { path: 'a.md', lines: 5 });
+  assert.throws(() => largestChange([{ path: 'a.md' }]), /Missing line count/);
+});
+
+test('most-changed file compares tracked diffs and untracked notes in a real worktree', async (t) => {
+  const f = fixture(t);
+  const git = (...args) => execFileSync('git', ['-C', f.sourceWorktree, ...args], { encoding: 'utf8', stdio: 'pipe' });
+  git('init', '-b', 'main');
+  fs.writeFileSync(path.join(f.sourceVault, 'small.md'), 'one\n');
+  git('add', 'Notes');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'base');
+  fs.rmSync(f.targetWorktree, { recursive: true });
+  git('worktree', 'add', '-b', 'feature', f.targetWorktree);
+  const run = (...args) => execFileSync('git', ['-C', f.targetWorktree, ...args], { encoding: 'utf8', stdio: 'pipe' });
+  fs.writeFileSync(path.join(f.targetVault, 'small.md'), 'one\ntwo\nthree\n'); // +2 committed
+  run('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-am', 'grow small');
+  fs.writeFileSync(path.join(f.targetVault, 'note.md'), 'a\nb\nc\nd'); // 1 deleted + 4 added, uncommitted
+  fs.writeFileSync(path.join(f.targetVault, 'draft note.md'), 'x\ny\nz\n'); // untracked, 3 lines
+  const { Store } = pluginModule();
+  const plugin = { settings: { repoPath: f.sourceWorktree, subtitle: 'largest' }, updateWorktreeStatus() {} };
+  plugin.store = new Store(plugin);
+  await plugin.store.refresh();
+  assert.equal(plugin.store.lastError, null);
+  const linked = plugin.store.state.worktrees.find((row) => row.branch === 'feature');
+  assert.deepEqual({ ...linked.largestChange }, { status: 'M', path: 'Notes/note.md', lines: 5 });
+
+  fs.writeFileSync(path.join(f.targetVault, 'draft note.md'), 'x\n'.repeat(9));
+  await plugin.store.refresh();
+  const grown = plugin.store.state.worktrees.find((row) => row.branch === 'feature');
+  assert.deepEqual({ ...grown.largestChange }, { status: '?', path: 'Notes/draft note.md', lines: 9 });
+
+  plugin.settings.subtitle = 'commit';
+  await plugin.store.refresh();
+  assert.equal(plugin.store.state.worktrees.find((row) => row.branch === 'feature').largestChange, null);
+});
+
+test('the subtitle setting saves, redraws panels, and loads line counts only when needed', async () => {
   let dropdown;
   class Setting {
     setName(name) { this.name = name; return this; }
@@ -679,18 +725,22 @@ test('the subtitle setting saves and redraws panels without a Git refresh', asyn
   const Plugin = pluginModule({ Setting });
   const events = [];
   let saves = 0;
+  let refreshes = 0;
   const plugin = { settings: { repoPath: '', mainBranch: '', showHiddenFiles: false, subtitle: 'commit' },
     registerDomEvent() {}, async saveData() { saves++; },
-    store: { async refresh() { throw new Error('no Git refresh expected'); }, trigger(...args) { events.push(args); } } };
+    store: { async refresh() { refreshes++; }, trigger(...args) { events.push(args); } } };
   const tab = new Plugin.SettingTab({}, plugin);
   tab.containerEl = { empty() {} };
   tab.display();
-  assert.deepEqual(Object.keys(dropdown.options), ['commit', 'folder', 'path', 'none']);
+  assert.deepEqual(Object.keys(dropdown.options), ['largest', 'commit', 'folder', 'path', 'none']);
   assert.equal(dropdown.value, 'commit');
   await dropdown.change('folder');
   assert.equal(plugin.settings.subtitle, 'folder');
   assert.equal(saves, 1);
+  assert.equal(refreshes, 0, 'switching between Git-free subtitles needs no Git query');
   assert.deepEqual(events, [['change', null]]);
+  await dropdown.change('largest');
+  assert.equal(refreshes, 1, 'line counts load on demand');
 });
 
 async function tabSwitchFixture(t, overrides = {}) {

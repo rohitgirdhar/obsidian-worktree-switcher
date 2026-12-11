@@ -110,6 +110,34 @@ function parseNameStatus(output) {
   return changes.filter((c) => c.path);
 }
 
+// Parses `git diff --numstat -z` into path -> changed line count (added +
+// deleted). Renames report the new path. Binary files count as 0 lines.
+function parseNumstat(output) {
+  const tokens = output.split('\0');
+  const lines = new Map();
+  for (let i = 0; i < tokens.length; i++) {
+    if (!tokens[i]) continue;
+    const match = /^(-|\d+)\t(-|\d+)\t(.*)$/s.exec(tokens[i]);
+    invariant(match, `Unexpected git numstat output: ${tokens[i]}`);
+    let file = match[3];
+    if (file === '') { file = tokens[i + 2]; i += 2; } // rename: src, then dst
+    invariant(file, 'Git numstat output ended inside a rename entry.');
+    const count = (n) => (n === '-' ? 0 : parseInt(n, 10));
+    lines.set(file, count(match[1]) + count(match[2]));
+  }
+  return lines;
+}
+
+// Picks the change with the most changed lines; ties go to the first path.
+function largestChange(changes) {
+  let best = null;
+  for (const change of changes) {
+    invariant(Number.isInteger(change.lines), `Missing line count for ${change.path}.`);
+    if (!best || change.lines > best.lines || (change.lines === best.lines && change.path < best.path)) best = change;
+  }
+  return best;
+}
+
 // Parses `git status --porcelain -z` into {xy, path} entries.
 function parseStatusZ(statusOut) {
   const tokens = statusOut.split('\0');
@@ -349,6 +377,7 @@ function isHiddenPath(file) {
 }
 
 const SUBTITLE_MODES = {
+  largest: 'Most-changed file',
   commit: 'Last commit message',
   folder: 'Folder name',
   path: 'Full folder path',
@@ -361,6 +390,7 @@ function worktreeSubtitle(row, mode) {
   if (mode === 'none') return null;
   if (mode === 'path') return row.path;
   if (mode === 'folder') return path.basename(row.path);
+  if (mode === 'largest') return row.largestChange ? path.basename(row.largestChange.path) : null;
   return row.commitSubject || null;
 }
 
@@ -368,7 +398,7 @@ if (!obsidian) {
   module.exports = {
     git, parseNameStatus, parseStatusZ, unionChanges, readWorktreeFile,
     resolveWorktreeVault, isHiddenPath, preserveDeletedWorktreeBuffers,
-    scanWorktreeVault, rebaseWorktreeVault, worktreeSubtitle,
+    scanWorktreeVault, rebaseWorktreeVault, worktreeSubtitle, parseNumstat, largestChange,
   };
   return;
 }
@@ -390,6 +420,7 @@ const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="10
 const VIEW_TYPE = 'worktree-switcher-view';
 const FILE_VIEW_TYPE = 'worktree-switcher-file-view';
 const POLL_MS = 4000;
+const UNTRACKED_COUNT_LIMIT = 5 * 1024 * 1024; // Larger untracked files count as 0 lines.
 
 class WorktreeStore extends Events {
   constructor(plugin) {
@@ -404,11 +435,47 @@ class WorktreeStore extends Events {
     this.repositoryPath = null;
     this.baseShaCache = new Map(); // `${wtHead}:${mainHead}` -> merge-base sha
     this.commitInfoCache = new Map(); // headSha -> { ts: commit time ms, subject }
+    this.untrackedLineCache = new Map(); // `${file}:${mtimeMs}:${size}` -> line count
   }
 
   repoPath() {
     const configured = this.plugin.settings.repoPath.trim();
     return configured || this.repositoryPath || this.plugin.app.vault.adapter.getBasePath();
+  }
+
+  // Returns the changes with `lines` = added + deleted lines. Untracked files
+  // have no diff, so every line counts as added; binary files count as 0.
+  async countChangedLines(worktree, diffTarget, changes, seen) {
+    const diffLines = parseNumstat(await git(worktree, ['diff', '--numstat', '-z', diffTarget]));
+    const counted = [];
+    for (const change of changes) {
+      if (change.status !== '?') {
+        invariant(diffLines.has(change.path), `Git numstat is missing ${change.path}.`);
+        counted.push({ ...change, lines: diffLines.get(change.path) });
+        continue;
+      }
+      const file = path.join(worktree, change.path);
+      let stat;
+      try { stat = await fs.promises.stat(file); } catch (error) {
+        if (error.code === 'ENOENT') continue; // Deleted between git status and now.
+        throw error;
+      }
+      const key = `${file}:${stat.mtimeMs}:${stat.size}`;
+      seen.add(key);
+      if (!this.untrackedLineCache.has(key)) {
+        let lines = 0;
+        if (stat.isFile() && stat.size <= UNTRACKED_COUNT_LIMIT) {
+          const data = await fs.promises.readFile(file);
+          if (!data.subarray(0, 8000).includes(0)) { // Git's binary test.
+            for (const byte of data) if (byte === 10) lines++;
+            if (data.length && data[data.length - 1] !== 10) lines++;
+          }
+        }
+        this.untrackedLineCache.set(key, lines);
+      }
+      counted.push({ ...change, lines: this.untrackedLineCache.get(key) });
+    }
+    return counted;
   }
 
   // The plugin holds one subscription to detect deletion, even with no panel.
@@ -443,6 +510,7 @@ class WorktreeStore extends Events {
       this.repositoryPath = main.path;
       const base = main.branch || 'HEAD';
       const rows = [];
+      const untrackedSeen = new Set();
       for (const wt of wts) {
         // Git registrations can outlive external folder deletion.
         if (wt.prunable || !fs.existsSync(wt.path) ||
@@ -469,6 +537,9 @@ class WorktreeStore extends Events {
           const diff = parseNameStatus(await git(wt.path, ['diff', '--name-status', '-z', diffTarget]));
           const changes = unionChanges(diff, parseUntracked(status))
             .filter((change) => this.plugin.settings.showHiddenFiles || !isHiddenPath(change.path));
+          // Only the most-changed-file subtitle needs line counts.
+          const largest = this.plugin.settings.subtitle === 'largest'
+            ? largestChange(await this.countChangedLines(wt.path, diffTarget, changes, untrackedSeen)) : null;
           if (!this.commitInfoCache.has(wt.head)) {
             const out = await git(wt.path, ['log', '-1', '--format=%ct%x00%s', wt.head]);
             const sep = out.indexOf('\0');
@@ -481,8 +552,9 @@ class WorktreeStore extends Events {
             ...wt, isMain, changes, diffTarget,
             commitTs: commit.ts,
             commitSubject: commit.subject,
+            largestChange: largest,
             createdTs: isMain ? null : await linkedWorktreeCreationTime(wt.path),
-            slice: JSON.stringify([wt.head, wt.branch, changes, diffTarget]),
+            slice: JSON.stringify([wt.head, wt.branch, changes, diffTarget, largest]),
           });
         } catch (error) {
           // Cleanup may race any of the Git queries, not just the first one.
@@ -491,6 +563,7 @@ class WorktreeStore extends Events {
         }
       }
       invariant(rows.some(row => row.path === main.path), 'The main checkout is unavailable.');
+      for (const key of this.untrackedLineCache.keys()) if (!untrackedSeen.has(key)) this.untrackedLineCache.delete(key);
 
       const changedRows = new Set();
       const newPaths = new Set(rows.map((r) => r.path));
@@ -613,7 +686,9 @@ class WorktreeView extends ItemView {
     const subtitle = worktreeSubtitle(row, mode);
     if (subtitle != null) {
       const subtitleEl = rowEl.createDiv({ cls: 'worktree-view-meta' });
-      subtitleEl.setAttribute('title', mode === 'commit' ? `${subtitle}\n${row.path}` : row.path);
+      const detail = mode === 'commit' ? subtitle
+        : mode === 'largest' ? `${row.largestChange.path} (${row.largestChange.lines} lines changed)` : null;
+      subtitleEl.setAttribute('title', detail ? `${detail}\n${row.path}` : row.path);
       if (mode === 'path') {
         // Keep the folder name visible when a long parent path is truncated.
         const directoryName = path.basename(row.path);
@@ -844,7 +919,8 @@ class WorktreeSettingTab extends PluginSettingTab {
       .addDropdown((dropdown) => dropdown.addOptions(SUBTITLE_MODES).setValue(this.plugin.settings.subtitle).onChange(async (value) => {
         this.plugin.settings.subtitle = value;
         await this.plugin.saveData(this.plugin.settings);
-        this.plugin.store.trigger('change', null); // Rebuild open panels; Git state is unchanged.
+        this.plugin.store.trigger('change', null); // Rebuild open panels now.
+        if (value === 'largest') await this.plugin.store.refresh(); // Line counts load only for this mode.
       }));
     new Setting(this.containerEl)
       .setName('Show hidden files')
@@ -885,8 +961,8 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
   async onload() {
     this.unloaded = false;
     addIcon(ICON_ID, ICON_SVG);
-    this.settings = Object.assign({ repoPath: '', mainBranch: '', showHiddenFiles: false, subtitle: 'commit' }, await this.loadData());
-    if (!Object.hasOwn(SUBTITLE_MODES, this.settings.subtitle)) this.settings.subtitle = 'commit';
+    this.settings = Object.assign({ repoPath: '', mainBranch: '', showHiddenFiles: false, subtitle: 'largest' }, await this.loadData());
+    if (!Object.hasOwn(SUBTITLE_MODES, this.settings.subtitle)) this.settings.subtitle = 'largest';
     this.switching = false;
     this.tabSnapshot = null;
     this.registerDomEvent(document, 'keydown', (event) => {
