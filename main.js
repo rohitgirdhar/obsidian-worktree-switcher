@@ -485,7 +485,7 @@ class WorktreeStore extends Events {
       }
       // Git status collapses a new folder to `dir/`; score the files inside it.
       const files = change.path.endsWith('/')
-        ? parseUntracked(await git(worktree, ['status', '--porcelain', '-z', '--untracked-files=all', '--', change.path]))
+        ? parseUntracked(await git(worktree, ['status', '--porcelain', '-z', '--untracked-files=all', '--', `:(literal)${change.path}`]))
           .map((entry) => entry.path).filter(keep)
         : [change.path];
       for (const file of files) {
@@ -496,18 +496,26 @@ class WorktreeStore extends Events {
     return counted;
   }
 
+  // Null leaves the file out of the ranking: it was deleted after git status,
+  // or it cannot be read. Neither should break the rest of the panel.
   async untrackedLines(file, seen) {
-    let stat;
-    try { stat = await fs.promises.lstat(file); } catch (error) {
-      if (error.code === 'ENOENT') return null; // Deleted between git status and now.
+    const skip = (error) => {
+      if (error.code === 'ENOENT') return null;
+      if (error.code === 'EACCES' || error.code === 'EPERM') {
+        console.warn(`Worktree Switcher cannot read ${file} to count its lines: ${error.message}`);
+        return null;
+      }
       throw error;
-    }
+    };
+    let stat;
+    try { stat = await fs.promises.lstat(file); } catch (error) { return skip(error); }
     if (stat.isSymbolicLink()) return 1; // Never read through a link.
     if (!stat.isFile() || stat.size > UNTRACKED_COUNT_LIMIT) return 0;
     const key = `${file}:${stat.mtimeMs}:${stat.size}`;
     seen.add(key);
     if (!this.untrackedLineCache.has(key)) {
-      const data = await fs.promises.readFile(file);
+      let data;
+      try { data = await fs.promises.readFile(file); } catch (error) { return skip(error); }
       let lines = 0;
       if (!data.subarray(0, 8000).includes(0)) { // Git's binary test.
         for (const byte of data) if (byte === 10) lines++;

@@ -746,6 +746,26 @@ test('most-changed file compares tracked diffs and untracked notes in a real wor
   fs.rmSync(path.join(f.targetVault, 'New'), { recursive: true });
   fs.rmSync(path.join(f.targetVault, 'link.md'));
 
+  // A folder name that looks like a Git pathspec is still taken literally.
+  fs.mkdirSync(path.join(f.targetWorktree, ':(drafts)'));
+  fs.writeFileSync(path.join(f.targetWorktree, ':(drafts)', 'draft.md'), 'w\n'.repeat(20));
+  await plugin.store.refresh();
+  assert.equal(plugin.store.lastError, null);
+  assert.equal(plugin.store.state.worktrees.find((row) => row.branch === 'feature').largestChange.path, ':(drafts)/draft.md');
+
+  // An unreadable untracked file drops out of the ranking without failing the refresh.
+  const locked = path.join(f.targetWorktree, ':(drafts)', 'locked.md');
+  fs.writeFileSync(locked, 'l\n'.repeat(30));
+  fs.chmodSync(locked, 0);
+  const warn = console.warn;
+  console.warn = () => {};
+  try { await plugin.store.refresh(); } finally { console.warn = warn; fs.chmodSync(locked, 0o644); }
+  if (process.getuid?.() !== 0) { // root can read the file anyway
+    assert.equal(plugin.store.lastError, null);
+    assert.equal(plugin.store.state.worktrees.find((row) => row.branch === 'feature').largestChange.path, ':(drafts)/draft.md');
+  }
+  fs.rmSync(path.join(f.targetWorktree, ':(drafts)'), { recursive: true });
+
   Object.assign(plugin.settings, { title: 'largest', subtitle: 'path' }); // The title option needs counts too.
   await plugin.store.refresh();
   assert.equal(plugin.store.state.worktrees.find((row) => row.branch === 'feature').largestChange.path, 'Notes/draft note.md');
