@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.9, 2026-12-15
+
+Search the panel by branch, folder path, last commit message, or the
+most-changed file when shown. Open the list and switch worktrees while
+file changes load. Skip background file scans when all switcher views are closed.
+
 ## 0.0.8, 2026-12-11
 
 Add Worktree title and Worktree subtitle settings to choose what each
