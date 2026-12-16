@@ -266,7 +266,7 @@ test('a new linked worktree shows its creation age even when HEAD is two days ol
   git('worktree', 'add', '-b', 'feature', f.targetWorktree);
   const gitDir = path.join(f.sourceWorktree, '.git', 'worktrees', 'feature');
   let birthtimeMs = created;
-  const { Store, View } = pluginModule({ fs: { ...fs, promises: {
+  const { Store, View } = pluginModule({ fs: { ...fs, promises: { ...fs.promises,
     async stat(file) {
       assert.equal(file, gitDir);
       return { birthtimeMs, ctimeMs: created + 1 };
@@ -299,6 +299,47 @@ test('a new linked worktree shows its creation age even when HEAD is two days ol
   view.patchPresence();
   assert.equal(label.text, 'last commit 2d ago');
   assert.equal(label.title, '');
+});
+
+test('panel and picker lists pin main and sort by checkout creation before scanning files', async (t) => {
+  const f = fixture(t);
+  const run = (...args) => execFileSync('git', ['-C', f.sourceWorktree, ...args], { stdio: 'pipe' });
+  run('init', '-b', 'main');
+  run('add', 'Notes/note.md');
+  run('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'base');
+  const times = { a: 0, b: 20, c: 20, d: 10, e: 30 };
+  for (const branch of Object.keys(times)) run('worktree', 'add', '-b', branch, path.join(f.dir, branch));
+  // Git can write relative pointers to its per-worktree metadata.
+  const file = path.join(f.dir, 'e', '.git');
+  const dir = path.join(f.sourceWorktree, '.git', 'worktrees', 'e');
+  fs.writeFileSync(file, 'gitdir: ' + path.relative(path.dirname(file), dir) + '\n');
+  let picker;
+  const Plugin = pluginModule({ SuggestModal: class {
+    setPlaceholder() {}
+    open() { picker = this; }
+  }, fs: { ...fs, promises: { ...fs.promises,
+    async stat(gitDir) {
+      const branch = path.basename(gitDir);
+      assert.equal(gitDir, path.join(f.sourceWorktree, '.git', 'worktrees', branch));
+      return { birthtimeMs: times[branch], ctimeMs: 100 };
+    },
+  } } });
+  const plugin = Object.create(Plugin.prototype);
+  plugin.settings = { repoPath: f.sourceWorktree };
+  const store = plugin.store = new Plugin.Store(plugin);
+  const branches = rows => Array.from(rows, row => row.branch);
+  await plugin.showWorktreePicker();
+  const order = ['main', 'e', 'b', 'c', 'd', 'a'];
+  assert.deepEqual(branches(store.state.worktrees), order);
+  assert.deepEqual(branches(picker.getSuggestions('')), order);
+  assert.ok(store.state.worktrees.every(row => row.changes === null));
+  await store.refresh();
+  assert.equal(store.lastError, null);
+  assert.deepEqual(branches(store.state.worktrees), order);
+  assert.ok(store.state.worktrees.every(row => row.changes.length === 0));
+  times.a = 40;
+  await store.refresh({ details: false });
+  assert.deepEqual(branches(store.state.worktrees), ['main', 'a', 'e', 'b', 'c', 'd']);
 });
 
 test('list refresh ignores deleted Git registrations and awaits concurrent refreshes', async (t) => {
@@ -349,7 +390,7 @@ test('the list stays usable during a slow scan and a newer list wins over its re
   const scan = store.refresh();
   await scanning;
   try {
-    assert.deepEqual(Array.from(store.state.worktrees, row => row.branch), branches);
+    assert.deepEqual(Array.from(store.state.worktrees, row => row.branch).sort(), [...branches].sort());
     assert.ok(store.state.worktrees.every(row => row.changes === null));
     run('worktree', 'remove', path.join(f.dir, 'e'));
     await store.refresh({ details: false });
@@ -360,13 +401,86 @@ test('the list stays usable during a slow scan and a newer list wins over its re
   await scan;
   assert.equal(store.lastError, null);
   assert.equal(store.state.worktrees.length, 5);
-  assert.ok(store.state.worktrees.every(row => row.changes === null), 'discard the obsolete scan');
+  assert.ok(store.state.worktrees.every(row => row.changes.length === 0), 'keep results for surviving rows');
   await store.refresh();
   assert.equal(store.lastError, null);
-  assert.deepEqual(Array.from(store.state.worktrees, row => row.branch), branches.slice(0, -1));
+  assert.deepEqual(Array.from(store.state.worktrees, row => row.branch).sort(), branches.slice(0, -1).sort());
   assert.ok(store.state.worktrees.every(row => row.changes.length === 0));
   assert.equal(peak, 4);
   assert.equal(active.size, 0);
+});
+
+test('startup can recover when a linked checkout disappears during the first commit lookup', async (t) => {
+  const f = await tabSwitchFixture(t);
+  const plugin = f.plugin;
+  plugin.currentWorktreePath = f.targetWorktree;
+  f.adapter.basePath = f.targetVault;
+  const store = plugin.store = new plugin.constructor.Store(plugin);
+  const loadCommits = store.loadCommits.bind(store);
+  let removed = false;
+  store.loadCommits = async (repo, rows) => {
+    if (!removed) {
+      f.run('worktree', 'remove', '--force', f.targetWorktree);
+      removed = true;
+    }
+    return loadCommits(repo, rows);
+  };
+  let destination;
+  plugin.switchWorktree = async row => { destination = row.path; };
+  await store.refresh({ details: false });
+  assert.ok(removed);
+  assert.equal(store.repoPath(), f.sourceWorktree);
+  await store.refresh({ details: false });
+  assert.equal(store.lastError, null);
+  assert.equal(store.state.worktrees.length, 1);
+  assert.equal(destination, f.sourceWorktree);
+});
+
+test('a main commit keeps a linked row loaded and searchable while differences refresh', async (t) => {
+  const f = await tabSwitchFixture(t);
+  const { store, settings } = f.plugin;
+  settings.title = 'largest';
+  await store.refresh();
+  assert.equal(store.lastError, null);
+  const previous = store.state.worktrees[1];
+  assert.equal(previous.largestChange.path, 'Notes/note.md');
+  f.run('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'new main');
+  const changes = [];
+  store.trigger = (name, changed) => { if (name === 'change') changes.push([...changed]); };
+  await store.refresh({ details: false });
+  assert.equal(store.lastError, null);
+  assert.equal(store.state.worktrees[0].commitSubject, 'new main');
+  assert.equal(store.state.worktrees[1], previous);
+  await store.refresh();
+  assert.equal(store.lastError, null);
+  assert.deepEqual(changes, [[f.sourceWorktree]]);
+});
+
+test('a commit mid-scan retries the changed checkout and keeps other results', async t => {
+  const f = await tabSwitchFixture(t);
+  const { store } = f.plugin;
+  const load = store.loadChanges.bind(store);
+  const calls = new Map();
+  fs.writeFileSync(path.join(f.sourceVault, 'new.md'), 'extra');
+  store.loadChanges = async (row, ...args) => {
+    const count = (calls.get(row.path) || 0) + 1;
+    calls.set(row.path, count);
+    const result = await load(row, ...args);
+    if (!row.isMain && count === 1) {
+      f.run('-C', row.path, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+        'commit', '-am', 'commit during scan');
+      await store.refresh({ details: false });
+    }
+    return result;
+  };
+  await store.refresh();
+  assert.equal(store.lastError, null);
+  const [main, linked] = store.state.worktrees;
+  assert.equal(main.changes[0].path, 'Notes/new.md');
+  assert.equal(linked.commitSubject, 'commit during scan');
+  assert.equal(calls.get(main.path), 1);
+  assert.equal(calls.get(linked.path), 2);
+  assert.equal(linked.changes[0].path, 'Notes/note.md');
 });
 
 test('the full switch command leaves a deleted current worktree without spawning Git in it', async (t) => {
@@ -639,7 +753,8 @@ test('startup, the picker and closed-panel polls skip file scans and still detec
   await plugin.onload();
   assert.equal(plugin.store.lastError, null);
   assert.deepEqual(calls.splice(0), ['rev-parse', 'worktree', 'log']);
-  assert.deepEqual(Array.from(plugin.store.state.worktrees, row => row.commitSubject), ['fixture', 'Special subject', 'fixture']);
+  assert.deepEqual(Object.fromEntries(plugin.store.state.worktrees.map(row => [row.branch, row.commitSubject])),
+    { main: 'fixture', feature: 'Special subject', other: 'fixture' });
   await plugin.showWorktreePicker();
   assert.deepEqual(Array.from(picker.getSuggestions(' SPECIAL '), row => row.branch), ['feature']);
   assert.deepEqual(calls.splice(0), ['worktree']);

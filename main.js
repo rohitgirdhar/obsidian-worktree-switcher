@@ -59,12 +59,23 @@ async function git(cwd, args) {
 }
 
 async function linkedWorktreeCreationTime(worktreePath) {
-  // The Git directory belongs to this checkout and survives a worktree move.
-  const gitDir = (await git(worktreePath, ['rev-parse', '--absolute-git-dir'])).replace(/\r?\n$/, '');
-  invariant(path.isAbsolute(gitDir), 'Git returned an invalid worktree metadata path.');
-  const { birthtimeMs, ctimeMs } = await fs.promises.stat(gitDir);
-  // Some filesystems report zero or ctime in place of a creation timestamp.
-  return birthtimeMs > 0 && birthtimeMs !== ctimeMs ? birthtimeMs : null;
+  // The checkout's Git directory survives a move. Read its pointer directly
+  // so sorting the list doesn't start a Git process in every worktree.
+  const file = path.join(worktreePath, '.git');
+  try {
+    const stat = await fs.promises.lstat(file);
+    if (!stat.isFile() || stat.size > 16384) return null;
+    const pointer = (await fs.promises.readFile(file, 'utf8')).replace(/\r?\n$/, '');
+    if (!pointer.startsWith('gitdir: ') || pointer.length === 8) return null;
+    const gitDir = path.resolve(worktreePath, pointer.slice(8));
+    const { birthtimeMs, ctimeMs } = await fs.promises.stat(gitDir);
+    // Some filesystems report zero or ctime in place of a creation timestamp.
+    return birthtimeMs > 0 && birthtimeMs !== ctimeMs ? birthtimeMs : null;
+  } catch (error) {
+    // Missing or unreadable creation metadata must not block switching.
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return null;
+    throw error;
+  }
 }
 
 // Parses `git worktree list --porcelain` output into worktree objects.
@@ -455,22 +466,26 @@ const FILE_VIEW_TYPE = 'worktree-switcher-file-view';
 const POLL_MS = 4000;
 const UNTRACKED_COUNT_LIMIT = 5 * 1024 * 1024; // Larger untracked files count as 0 lines.
 
-// Keep Git's order and limit concurrent disk scans. Drain the workers before
+// Limit concurrent disk scans. Drain the workers before
 // another refresh can start, even if one checkout fails.
 async function mapWorktrees(rows, load) {
-  const results = new Array(rows.length);
+  const results = new Map();
   let next = 0;
   let failure;
   async function worker() {
     while (next < rows.length && !failure) {
       const i = next++;
-      try { results[i] = await load(rows[i]); }
+      try { results.set(rows[i], await load(rows[i])); }
       catch (error) { failure = error; }
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, rows.length) }, worker));
   if (failure) throw failure;
-  return results.filter(row => row !== null); // Deleted during the scan.
+  return results;
+}
+
+function rowSlice(row) {
+  return JSON.stringify([row.identity, row.changes, row.diffTarget, row.largestChange]);
 }
 
 class WorktreeStore extends Events {
@@ -598,21 +613,41 @@ class WorktreeStore extends Events {
       if (this.plugin.unloaded) return;
       // Switching rechecks the list, so release the list promise first.
       await this.plugin.autoSwitchDeletedWorktree?.();
-      if (!details || state !== this.state || this.plugin.unloaded) return;
+      if (!details || this.plugin.unloaded) return;
 
       const untrackedSeen = new Set();
       const settings = { ...this.plugin.settings };
-      const rows = await mapWorktrees(state.worktrees, row => {
-        if (state !== this.state || this.plugin.unloaded) return null;
-        return this.loadChanges(row, state, settings, untrackedSeen);
-      });
-      // A newer list may have removed a checkout or changed its HEAD.
-      if (state !== this.state || this.plugin.unloaded) return;
-      invariant(rows.some(row => row.path === state.main.path), 'The main checkout is unavailable.');
+      state = this.state;
+      let pending = state.worktrees;
+      // An unchanged checkout keeps its row object across list polls. Match
+      // by object so a late result cannot restore a removed or replaced row.
+      // Retry moved heads once. Further changes wait for the next poll.
+      for (let pass = 0; pass < 2 && pending.length; pass++) {
+        const results = await mapWorktrees(pending, row => {
+          if (this.plugin.unloaded) return null;
+          return this.loadChanges(row, state, settings, untrackedSeen);
+        });
+        if (this.plugin.unloaded || state.repo !== this.state.repo) return;
+        const rows = [];
+        const retry = [];
+        for (const row of this.state.worktrees) {
+          const baseMoved = !row.isMain && row.branch && state.main.head !== this.state.main.head;
+          if (baseMoved || !results.has(row)) {
+            rows.push(row);
+            if (pass === 0) retry.push(row);
+          } else {
+            const updated = results.get(row);
+            if (updated) rows.push(updated); // May have been deleted during a query.
+          }
+        }
+        invariant(rows.some(row => row.path === this.state.main.path), 'The main checkout is unavailable.');
+        this.publish({ ...this.state, worktrees: rows }, true);
+        state = this.state;
+        pending = retry;
+      }
       for (const key of this.untrackedLineCache.keys()) if (!untrackedSeen.has(key)) this.untrackedLineCache.delete(key);
-      this.publish({ ...state, worktrees: rows }, true);
     } catch (e) {
-      if (this.plugin.unloaded || (state && state !== this.state)) return;
+      if (this.plugin.unloaded || (state && state.repo !== this.state.repo)) return;
       this.staleSince = this.staleSince || Date.now();
       if (state) this.detailError = e;
       else this.listError = e;
@@ -630,20 +665,33 @@ class WorktreeStore extends Events {
     const present = wts.filter(wt => !wt.prunable &&
       fs.existsSync(wt === main || wt.bare ? wt.path : path.join(wt.path, '.git')));
     invariant(present[0] === main, 'The main checkout is unavailable.');
-    await this.loadCommits(repo, present);
-    if (this.plugin.unloaded) return;
     if (configured !== this.plugin.settings.repoPath) return this.refreshList();
     this.repositoryPath = main.path;
+    const [creationTimes] = await Promise.all([
+      mapWorktrees(present, wt => wt === main || wt.bare ? null : linkedWorktreeCreationTime(wt.path)),
+      this.loadCommits(main.path, present),
+    ]);
+    if (this.plugin.unloaded) return;
+    if (configured !== this.plugin.settings.repoPath) return this.refreshList();
 
     const previous = new Map(this.state?.worktrees.map(row => [row.path, row]));
     const rows = present.map(wt => {
-      const identity = JSON.stringify([wt, main.head, main.branch]);
+      const createdTs = creationTimes.get(wt);
+      const identity = JSON.stringify([wt, createdTs]);
       const old = previous.get(wt.path);
       if (old?.identity === identity) return old;
       const commit = this.commitInfoCache.get(wt.head);
-      return { ...wt, isMain: wt === main && !wt.bare, identity, slice: identity,
-        commitTs: commit?.ts, commitSubject: commit?.subject, changes: wt.bare ? [] : null };
+      const keep = wt.branch && old?.branch === wt.branch && old.createdTs === createdTs ? old : null;
+      const row = { ...wt, isMain: wt === main && !wt.bare, identity,
+        commitTs: commit?.ts, commitSubject: commit?.subject, changes: wt.bare ? [] : keep?.changes ?? null,
+        diffTarget: keep?.diffTarget, createdTs, largestChange: keep?.largestChange };
+      row.slice = rowSlice(row);
+      return row;
     });
+    // Pin the original checkout. Stable sort keeps Git order for ties and
+    // puts unknown times last without using the date of an unrelated commit.
+    rows.sort((a, b) => Number(b.path === main.path) - Number(a.path === main.path) ||
+      (b.createdTs ?? 0) - (a.createdTs ?? 0));
     if (!this.state || previous.size !== rows.length || rows.some((row, i) => row !== this.state.worktrees[i])) {
       this.publish({ repo: this.repoPath(), main, base: main.branch || 'HEAD', worktrees: rows });
     } else if (this.listError) this.publish(this.state);
@@ -697,9 +745,9 @@ class WorktreeStore extends Events {
       const changes = unionChanges(diff, parseUntracked(status)).filter(change => keep(change.path));
       const largest = needsLineCounts(settings) && changes.length
         ? largestChange(await this.countChangedLines(row.path, diffTarget, changes, untrackedSeen, keep)) : null;
-      return { ...row, changes, diffTarget, largestChange: largest,
-        createdTs: row.isMain ? null : await linkedWorktreeCreationTime(row.path),
-        slice: JSON.stringify([row.identity, changes, diffTarget, largest]) };
+      const updated = { ...row, changes, diffTarget, largestChange: largest };
+      updated.slice = rowSlice(updated);
+      return updated;
     } catch (error) {
       // Cleanup may race any of the Git queries, not just the first one.
       if (!fs.existsSync(row.path) || (!row.isMain && !fs.existsSync(path.join(row.path, '.git')))) return null;
@@ -757,6 +805,7 @@ class WorktreeView extends ItemView {
     el.empty();
     el.addClass('worktree-panel');
     this.rowEls.clear();
+    this.listKey = null;
     const header = el.createDiv({ cls: 'nav-header worktree-header' });
     this.repoNameEl = header.createSpan({ cls: 'worktree-view-branch' });
     this.liveEl = header.createSpan({ cls: 'worktree-view-fresh' });
@@ -809,9 +858,10 @@ class WorktreeView extends ItemView {
     this.repoNameEl.setText(path.basename(state.repo));
     this.repoNameEl.setAttribute('title', path.basename(state.repo));
     // Finishing a scan must not reset a selector that's already open.
-    const listChanged = this.rowEls.size !== state.worktrees.length ||
-      state.worktrees.some(row => this.rowEls.get(row.path)?.row.identity !== row.identity);
+    const listKey = JSON.stringify(state.worktrees.map(row => [row.path, branchLabel(row)]));
+    const listChanged = this.listKey !== listKey;
     if (listChanged) {
+      this.listKey = listKey;
       this.worktreeSelect.empty();
       for (const row of state.worktrees.filter((wt) => !wt.bare)) {
         this.worktreeSelect.createEl('option', { text: row.branch || `Detached ${row.head.slice(0, 8)}`, value: row.path });
@@ -1004,10 +1054,6 @@ class WorktreeFileView extends ItemView {
     const row = storeState ? storeState.worktrees.find((r) => r.path === wtPath) : null;
     if (storeState && !row) {
       el.createDiv({ cls: 'worktree-view-meta', text: 'This worktree no longer exists (merged or removed).' });
-      return;
-    }
-    if (mode === 'diff' && row?.changes === null) {
-      el.createDiv({ cls: 'worktree-view-meta', text: 'Loading changes…' });
       return;
     }
     const diffTarget = (row && row.diffTarget) || this.state.diffTarget || 'HEAD';

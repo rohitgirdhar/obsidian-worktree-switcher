@@ -47,8 +47,12 @@ commit message. If either label shows the most-changed file, you can also
 search for that file by name or path. Search ignores case. Press Escape in the
 search field to show all worktrees again. Filtering keeps expanded rows open.
 
-The panel lists worktrees first, then fills in changed files and line counts
-as they load. You can search or switch while it scans. With the panel and
+The panel and pickers keep the main checkout first, followed by linked
+worktrees in order of creation, newest first. Worktrees without a reliable
+creation time go last. New commits don't change the order.
+
+The panel lists worktrees first and updates changed files and line counts
+when the scan finishes. You can search or switch while it scans. With the panel and
 diff or preview tabs closed, background checks skip file scans. The status-bar
 picker waits for line counts only if you use the most-changed file as a label.
 
