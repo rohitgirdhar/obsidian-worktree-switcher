@@ -22,7 +22,8 @@
   color: var(--text-muted);
   font-size: var(--font-ui-small);
 }
-.worktree-switch-controls select {
+.worktree-switch-controls select,
+.worktree-switch-controls input[type="search"] {
   width: 100%;
   min-width: 0;
   max-width: 100%;

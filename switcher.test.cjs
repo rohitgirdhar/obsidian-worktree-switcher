@@ -239,6 +239,8 @@ function pluginModule(overrides = {}) {
   shim.Events = class { trigger() {} };
   shim.Notice = class { hide() {} };
   shim.addIcon = () => {};
+  shim.setIcon = () => {};
+  if (overrides.SuggestModal) shim.SuggestModal = overrides.SuggestModal;
   if (overrides.Setting) shim.Setting = overrides.Setting;
   const module = { exports: {} };
   vm.runInNewContext('(function(){' + fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8') +
@@ -264,7 +266,7 @@ test('a new linked worktree shows its creation age even when HEAD is two days ol
   git('worktree', 'add', '-b', 'feature', f.targetWorktree);
   const gitDir = path.join(f.sourceWorktree, '.git', 'worktrees', 'feature');
   let birthtimeMs = created;
-  const { Store, View } = pluginModule({ fs: { ...fs, promises: {
+  const { Store, View } = pluginModule({ fs: { ...fs, promises: { ...fs.promises,
     async stat(file) {
       assert.equal(file, gitDir);
       return { birthtimeMs, ctimeMs: created + 1 };
@@ -299,6 +301,47 @@ test('a new linked worktree shows its creation age even when HEAD is two days ol
   assert.equal(label.title, '');
 });
 
+test('panel and picker lists pin main and sort by checkout creation before scanning files', async (t) => {
+  const f = fixture(t);
+  const run = (...args) => execFileSync('git', ['-C', f.sourceWorktree, ...args], { stdio: 'pipe' });
+  run('init', '-b', 'main');
+  run('add', 'Notes/note.md');
+  run('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'base');
+  const times = { a: 0, b: 20, c: 20, d: 10, e: 30 };
+  for (const branch of Object.keys(times)) run('worktree', 'add', '-b', branch, path.join(f.dir, branch));
+  // Git can write relative pointers to its per-worktree metadata.
+  const file = path.join(f.dir, 'e', '.git');
+  const dir = path.join(f.sourceWorktree, '.git', 'worktrees', 'e');
+  fs.writeFileSync(file, 'gitdir: ' + path.relative(path.dirname(file), dir) + '\n');
+  let picker;
+  const Plugin = pluginModule({ SuggestModal: class {
+    setPlaceholder() {}
+    open() { picker = this; }
+  }, fs: { ...fs, promises: { ...fs.promises,
+    async stat(gitDir) {
+      const branch = path.basename(gitDir);
+      assert.equal(gitDir, path.join(f.sourceWorktree, '.git', 'worktrees', branch));
+      return { birthtimeMs: times[branch], ctimeMs: 100 };
+    },
+  } } });
+  const plugin = Object.create(Plugin.prototype);
+  plugin.settings = { repoPath: f.sourceWorktree };
+  const store = plugin.store = new Plugin.Store(plugin);
+  const branches = rows => Array.from(rows, row => row.branch);
+  await plugin.showWorktreePicker();
+  const order = ['main', 'e', 'b', 'c', 'd', 'a'];
+  assert.deepEqual(branches(store.state.worktrees), order);
+  assert.deepEqual(branches(picker.getSuggestions('')), order);
+  assert.ok(store.state.worktrees.every(row => row.changes === null));
+  await store.refresh();
+  assert.equal(store.lastError, null);
+  assert.deepEqual(branches(store.state.worktrees), order);
+  assert.ok(store.state.worktrees.every(row => row.changes.length === 0));
+  times.a = 40;
+  await store.refresh({ details: false });
+  assert.deepEqual(branches(store.state.worktrees), ['main', 'a', 'e', 'b', 'c', 'd']);
+});
+
 test('list refresh ignores deleted Git registrations and awaits concurrent refreshes', async (t) => {
   const f = fixture(t);
   const git = (...args) => execFileSync('git', ['-C', f.sourceWorktree, ...args], { encoding: 'utf8', stdio: 'pipe' });
@@ -319,6 +362,125 @@ test('list refresh ignores deleted Git registrations and awaits concurrent refre
   store.plugin.settings.repoPath = '';
   store.plugin.app = { vault: { adapter: { getBasePath: () => f.targetVault } } };
   assert.equal(store.repoPath(), f.sourceWorktree, 'Git remains anchored to the main checkout after deletion');
+});
+
+test('the list stays usable during a slow scan and a newer list wins over its results', async (t) => {
+  const f = fixture(t);
+  const run = (...args) => execFileSync('git', ['-C', f.sourceWorktree, ...args], { stdio: 'pipe' });
+  run('init', '-b', 'main');
+  run('add', 'Notes/note.md');
+  run('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'fixture');
+  const branches = ['main', 'a', 'b', 'c', 'd', 'e'];
+  for (const branch of branches.slice(1)) run('worktree', 'add', '-b', branch, path.join(f.dir, branch));
+  const { Store } = pluginModule();
+  const store = new Store({ settings: { repoPath: f.sourceWorktree }, updateWorktreeStatus() {} });
+  let release, started;
+  const paused = new Promise(resolve => { release = resolve; });
+  const scanning = new Promise(resolve => { started = resolve; });
+  const load = store.loadChanges.bind(store);
+  const active = new Set();
+  let peak = 0;
+  store.loadChanges = async (row, ...args) => {
+    active.add(row.branch);
+    peak = Math.max(peak, active.size);
+    started();
+    if (row.isMain) await paused;
+    try { return await load(row, ...args); } finally { active.delete(row.branch); }
+  };
+  const scan = store.refresh();
+  await scanning;
+  try {
+    assert.deepEqual(Array.from(store.state.worktrees, row => row.branch).sort(), [...branches].sort());
+    assert.ok(store.state.worktrees.every(row => row.changes === null));
+    run('worktree', 'remove', path.join(f.dir, 'e'));
+    await store.refresh({ details: false });
+    assert.equal(store.lastError, null);
+    assert.equal(store.state.worktrees.length, 5);
+    assert.ok(active.has('main'));
+  } finally { release(); }
+  await scan;
+  assert.equal(store.lastError, null);
+  assert.equal(store.state.worktrees.length, 5);
+  assert.ok(store.state.worktrees.every(row => row.changes.length === 0), 'keep results for surviving rows');
+  await store.refresh();
+  assert.equal(store.lastError, null);
+  assert.deepEqual(Array.from(store.state.worktrees, row => row.branch).sort(), branches.slice(0, -1).sort());
+  assert.ok(store.state.worktrees.every(row => row.changes.length === 0));
+  assert.equal(peak, 4);
+  assert.equal(active.size, 0);
+});
+
+test('startup can recover when a linked checkout disappears during the first commit lookup', async (t) => {
+  const f = await tabSwitchFixture(t);
+  const plugin = f.plugin;
+  plugin.currentWorktreePath = f.targetWorktree;
+  f.adapter.basePath = f.targetVault;
+  const store = plugin.store = new plugin.constructor.Store(plugin);
+  const loadCommits = store.loadCommits.bind(store);
+  let removed = false;
+  store.loadCommits = async (repo, rows) => {
+    if (!removed) {
+      f.run('worktree', 'remove', '--force', f.targetWorktree);
+      removed = true;
+    }
+    return loadCommits(repo, rows);
+  };
+  let destination;
+  plugin.switchWorktree = async row => { destination = row.path; };
+  await store.refresh({ details: false });
+  assert.ok(removed);
+  assert.equal(store.repoPath(), f.sourceWorktree);
+  await store.refresh({ details: false });
+  assert.equal(store.lastError, null);
+  assert.equal(store.state.worktrees.length, 1);
+  assert.equal(destination, f.sourceWorktree);
+});
+
+test('a main commit keeps a linked row loaded and searchable while differences refresh', async (t) => {
+  const f = await tabSwitchFixture(t);
+  const { store, settings } = f.plugin;
+  settings.title = 'largest';
+  await store.refresh();
+  assert.equal(store.lastError, null);
+  const previous = store.state.worktrees[1];
+  assert.equal(previous.largestChange.path, 'Notes/note.md');
+  f.run('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'new main');
+  const changes = [];
+  store.trigger = (name, changed) => { if (name === 'change') changes.push([...changed]); };
+  await store.refresh({ details: false });
+  assert.equal(store.lastError, null);
+  assert.equal(store.state.worktrees[0].commitSubject, 'new main');
+  assert.equal(store.state.worktrees[1], previous);
+  await store.refresh();
+  assert.equal(store.lastError, null);
+  assert.deepEqual(changes, [[f.sourceWorktree]]);
+});
+
+test('a commit mid-scan retries the changed checkout and keeps other results', async t => {
+  const f = await tabSwitchFixture(t);
+  const { store } = f.plugin;
+  const load = store.loadChanges.bind(store);
+  const calls = new Map();
+  fs.writeFileSync(path.join(f.sourceVault, 'new.md'), 'extra');
+  store.loadChanges = async (row, ...args) => {
+    const count = (calls.get(row.path) || 0) + 1;
+    calls.set(row.path, count);
+    const result = await load(row, ...args);
+    if (!row.isMain && count === 1) {
+      f.run('-C', row.path, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+        'commit', '-am', 'commit during scan');
+      await store.refresh({ details: false });
+    }
+    return result;
+  };
+  await store.refresh();
+  assert.equal(store.lastError, null);
+  const [main, linked] = store.state.worktrees;
+  assert.equal(main.changes[0].path, 'Notes/new.md');
+  assert.equal(linked.commitSubject, 'commit during scan');
+  assert.equal(calls.get(main.path), 1);
+  assert.equal(calls.get(linked.path), 2);
+  assert.equal(linked.changes[0].path, 'Notes/note.md');
 });
 
 test('the full switch command leaves a deleted current worktree without spawning Git in it', async (t) => {
@@ -342,6 +504,33 @@ test('the full switch command leaves a deleted current worktree without spawning
   assert.equal(plugin.currentWorktreePath, f.targetWorktree);
   assert.equal(plugin.switching, false);
   assert.equal(fs.existsSync(f.sourceWorktree), false);
+});
+
+test('list checks preserve file scan errors and a changed label gets its own scan', async (t) => {
+  const f = await tabSwitchFixture(t);
+  const { store, settings } = f.plugin;
+  const load = store.loadChanges.bind(store);
+  store.loadChanges = async () => { throw new Error('diff failed'); };
+  await store.refresh();
+  assert.match(store.lastError.message, /diff failed/);
+  await store.refresh({ details: false });
+  assert.equal(store.listError, null);
+  assert.ok(store.staleSince);
+  assert.match(store.lastError.message, /diff failed/);
+
+  let release, started;
+  const scanning = new Promise(resolve => { started = resolve; });
+  const pause = new Promise(resolve => { release = resolve; });
+  store.loadChanges = async (...args) => { started(); await pause; return load(...args); };
+  const first = store.refresh();
+  await scanning;
+  settings.title = 'largest';
+  const second = store.refresh();
+  release();
+  await Promise.all([first, second]);
+  assert.equal(store.lastError, null);
+  assert.equal(store.staleSince, null);
+  assert.equal(store.state.worktrees[1].largestChange.path, 'Notes/note.md');
 });
 
 test('a worktree deleted during a later Git query does not break other rows', async (t) => {
@@ -528,13 +717,30 @@ test('deleting an inactive worktree does not switch away from the active vault',
   assert.equal(plugin.currentWorktreePath, f.sourceWorktree);
 });
 
-test('plugin keeps polling after the panel closes and stops on unload', async (t) => {
+test('startup, the picker and closed-panel polls skip file scans and still detect deletion', async (t) => {
   const f = await liveFixture(t);
   const run = (...args) => execFileSync('git', ['-C', f.sourceWorktree, ...args], { stdio: 'pipe' });
   run('init', '-b', 'main'); run('add', 'Notes/note.md');
   run('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'fixture');
+  fs.rmSync(f.targetWorktree, { recursive: true });
+  run('worktree', 'add', '-b', 'feature', f.targetWorktree);
+  run('worktree', 'add', '-b', 'other', path.join(f.dir, 'other'));
+  run('-C', f.targetWorktree, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    'commit', '--allow-empty', '-m', 'Special subject');
+  const calls = [];
+  const { promisify } = require('node:util');
+  const realExec = promisify(require('node:child_process').execFile);
+  function execFile() {}
+  execFile[promisify.custom] = (command, args, options) => {
+    calls.push(args[1]);
+    return realExec(command, args, options);
+  };
+  let picker;
   const timers = new Map();
-  const Plugin = pluginModule({ window: {
+  const Plugin = pluginModule({ child_process: { execFile }, SuggestModal: class {
+    setPlaceholder() {}
+    open() { picker = this; }
+  }, window: {
     setInterval(callback, ms) { assert.equal(ms, 4000); timers.set(1, callback); return 1; },
     clearInterval(id) { timers.delete(id); },
   } });
@@ -545,12 +751,33 @@ test('plugin keeps polling after the panel closes and stops on unload', async (t
     addSettingTab() {}, addRibbonIcon() {}, addCommand() {}, registerInterval() {},
     addStatusBarItem() { return { addClass() {}, setAttribute() {}, setText() {} }; } });
   await plugin.onload();
-  await plugin.store.refresh();
+  assert.equal(plugin.store.lastError, null);
+  assert.deepEqual(calls.splice(0), ['rev-parse', 'worktree', 'log']);
+  assert.deepEqual(Object.fromEntries(plugin.store.state.worktrees.map(row => [row.branch, row.commitSubject])),
+    { main: 'fixture', feature: 'Special subject', other: 'fixture' });
+  await plugin.showWorktreePicker();
+  assert.deepEqual(Array.from(picker.getSuggestions(' SPECIAL '), row => row.branch), ['feature']);
+  assert.deepEqual(calls.splice(0), ['worktree']);
   assert.equal(plugin.store.subscribers, 1, 'plugin holds a subscription without any panel');
   assert.equal(timers.size, 1);
   plugin.store.acquire();
+  await plugin.store.refreshPromise;
+  assert.equal(plugin.store.lastError, null);
+  assert.equal(calls.filter(name => name === 'status').length, 3);
+  assert.equal(calls.filter(name => name === 'diff').length, 3);
+  assert.ok(!calls.includes('log'), 'the open panel reuses the commit labels');
   plugin.store.release();
   assert.equal(timers.size, 1, 'closing the last panel leaves recovery polling active');
+  calls.length = 0;
+  plugin.currentWorktreePath = f.targetWorktree;
+  f.adapter.basePath = f.targetVault;
+  let switched;
+  plugin.switchWorktree = async row => { switched = row.branch; };
+  run('worktree', 'remove', f.targetWorktree);
+  await timers.get(1)();
+  assert.deepEqual(calls, ['worktree']);
+  assert.equal(switched, 'main');
+  assert.equal(plugin.store.state.worktrees.length, 2);
   plugin.onunload();
   assert.equal(timers.size, 0);
 });
@@ -590,7 +817,7 @@ test('an in-flight refresh cannot start an automatic switch after unload', async
   plugin.store = new Plugin.Store(plugin);
   plugin.store.state = { worktrees: [{ path: f.sourceWorktree, branch: 'main' }] };
   let finish;
-  plugin.store.refreshOnce = () => new Promise(resolve => { finish = resolve; });
+  plugin.store.refreshList = () => new Promise(resolve => { finish = () => resolve(plugin.store.state); });
   const refresh = plugin.store.refresh();
   plugin.onunload();
   finish();
@@ -667,6 +894,68 @@ test('worktree title and subtitle show the chosen detail and reject unknown sett
   const bare = { path: '/repos/project.git', bare: true };
   assert.equal(worktreeTitle(bare, 'folder'), 'project.git', 'bare rows follow the title setting');
   assert.equal(worktreeTitle(bare, 'commit'), '(bare)');
+});
+
+test('panel search keeps the selector, filter and expanded rows intact across refreshes', () => {
+  const { View } = pluginModule();
+  const rows = [
+    { path: '/repo/main', branch: 'main', isMain: true, changes: [] },
+    { path: '/repo/topic folder', branch: 'feature', commitSubject: 'Edit notes', changes: null },
+  ];
+  const plugin = { store: { state: { repo: '/repo', worktrees: rows } }, currentWorktreePath: rows[0].path,
+    settings: { title: 'branch', subtitle: 'largest' } };
+  const view = new View(null, plugin);
+  const element = () => ({
+    value: '', children: [],
+    createEl(tag, options) {
+      const child = element();
+      child.textContent = options?.text;
+      child.value = options?.value || '';
+      this.children.push(child);
+      return child;
+    },
+    createDiv(options) { return this.createEl('div', options); },
+    createSpan(options) { return this.createEl('span', options); },
+    setText(text) { this.textContent = text; },
+    setAttribute(name, value) { this[name] = value; },
+    getAttribute(name) { return this[name]; },
+    empty() { this.children = []; },
+    hide() {}, appendChild() {}, addClass() {}, toggleClass() {},
+  });
+  view.contentEl = element();
+  view.renderShell();
+  view.expandedPaths.add(rows[1].path);
+  view.renderRows(null);
+  const input = view.searchEl;
+  const topic = view.rowEls.get(rows[1].path).rowEl;
+  const details = () => topic.children.at(-1).children;
+  assert.equal(details()[0].textContent, 'Loading changes…');
+  const visible = () => Array.from(view.rowEls.values()).filter(info => !info.rowEl.hidden).map(info => info.row.branch);
+  const type = query => { input.value = query; input.oninput(); return visible(); };
+  assert.deepEqual(type(' MAIN '), ['main']);
+  assert.deepEqual(type('FeAture'), ['feature']);
+  assert.deepEqual(type('topic folder'), ['feature']);
+  assert.deepEqual(type('edit notes'), ['feature']);
+  assert.deepEqual(type('draft.md'), []);
+  assert.equal(view.searchStatusEl.textContent, 'No matching worktrees.');
+  const change = { status: 'M', path: 'Notes/Draft.md', lines: 2 };
+  rows[1] = { ...rows[1], largestChange: change, changes: [change] };
+  view.renderRows(new Set([rows[1].path]));
+  assert.equal(view.searchEl, input);
+  assert.equal(input.value, 'draft.md');
+  assert.deepEqual(visible(), ['feature']);
+  assert.equal(view.searchStatusEl.textContent, '1 of 2 worktrees');
+  assert.equal(view.worktreeSelect.value, rows[0].path);
+  assert.equal(view.worktreeSelect.children.length, 2);
+  assert.equal(details()[0].children[1].textContent, 'Notes/Draft.md');
+  plugin.settings.subtitle = 'path';
+  view.renderRows(null);
+  assert.deepEqual(visible(), [], 'a hidden most-changed label no longer matches');
+  input.onkeydown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(input.value, '');
+  assert.deepEqual(visible(), ['main', 'feature']);
+  assert.equal(view.footerEl.hidden, false);
+  assert.equal(view.rowEls.get(rows[1].path).rowEl, topic);
 });
 
 test('a path that name-status lists without a line diff counts as zero lines', async (t) => {

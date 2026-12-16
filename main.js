@@ -59,12 +59,23 @@ async function git(cwd, args) {
 }
 
 async function linkedWorktreeCreationTime(worktreePath) {
-  // The Git directory belongs to this checkout and survives a worktree move.
-  const gitDir = (await git(worktreePath, ['rev-parse', '--absolute-git-dir'])).replace(/\r?\n$/, '');
-  invariant(path.isAbsolute(gitDir), 'Git returned an invalid worktree metadata path.');
-  const { birthtimeMs, ctimeMs } = await fs.promises.stat(gitDir);
-  // Some filesystems report zero or ctime in place of a creation timestamp.
-  return birthtimeMs > 0 && birthtimeMs !== ctimeMs ? birthtimeMs : null;
+  // The checkout's Git directory survives a move. Read its pointer directly
+  // so sorting the list doesn't start a Git process in every worktree.
+  const file = path.join(worktreePath, '.git');
+  try {
+    const stat = await fs.promises.lstat(file);
+    if (!stat.isFile() || stat.size > 16384) return null;
+    const pointer = (await fs.promises.readFile(file, 'utf8')).replace(/\r?\n$/, '');
+    if (!pointer.startsWith('gitdir: ') || pointer.length === 8) return null;
+    const gitDir = path.resolve(worktreePath, pointer.slice(8));
+    const { birthtimeMs, ctimeMs } = await fs.promises.stat(gitDir);
+    // Some filesystems report zero or ctime in place of a creation timestamp.
+    return birthtimeMs > 0 && birthtimeMs !== ctimeMs ? birthtimeMs : null;
+  } catch (error) {
+    // Missing or unreadable creation metadata must not block switching.
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) return null;
+    throw error;
+  }
 }
 
 // Parses `git worktree list --porcelain` output into worktree objects.
@@ -396,6 +407,12 @@ function branchLabel(row) {
   return row.bare ? '(bare)' : row.branch || `(detached @ ${(row.head || '').slice(0, 8)})`;
 }
 
+function matchesWorktree(row, query, settings) {
+  const largest = needsLineCounts(settings) ? row.largestChange?.path : null;
+  return !query || [branchLabel(row), row.path, row.commitSubject, largest]
+    .some(value => value?.toLowerCase().includes(query));
+}
+
 // One line describing a worktree. Null means the chosen detail is empty,
 // for example a most-changed file in a worktree with no changes.
 function worktreeLine(row, mode) {
@@ -449,6 +466,28 @@ const FILE_VIEW_TYPE = 'worktree-switcher-file-view';
 const POLL_MS = 4000;
 const UNTRACKED_COUNT_LIMIT = 5 * 1024 * 1024; // Larger untracked files count as 0 lines.
 
+// Limit concurrent disk scans. Drain the workers before
+// another refresh can start, even if one checkout fails.
+async function mapWorktrees(rows, load) {
+  const results = new Map();
+  let next = 0;
+  let failure;
+  async function worker() {
+    while (next < rows.length && !failure) {
+      const i = next++;
+      try { results.set(rows[i], await load(rows[i])); }
+      catch (error) { failure = error; }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, rows.length) }, worker));
+  if (failure) throw failure;
+  return results;
+}
+
+function rowSlice(row) {
+  return JSON.stringify([row.identity, row.changes, row.diffTarget, row.largestChange]);
+}
+
 class WorktreeStore extends Events {
   constructor(plugin) {
     super();
@@ -458,7 +497,8 @@ class WorktreeStore extends Events {
     this.state = null;
     this.slices = new Map();
     this.staleSince = null;
-    this.lastError = null;
+    this.listError = null;
+    this.detailError = null;
     this.repositoryPath = null;
     this.baseShaCache = new Map(); // `${wtHead}:${mainHead}` -> merge-base sha
     this.commitInfoCache = new Map(); // headSha -> { ts: commit time ms, subject }
@@ -470,11 +510,14 @@ class WorktreeStore extends Events {
     return configured || this.repositoryPath || this.plugin.app.vault.adapter.getBasePath();
   }
 
+  get lastError() { return this.listError || this.detailError; }
+
   // Returns the changes with `lines` = added + deleted lines. Untracked files
   // have no diff, so every line counts as added; binary files count as 0 and
   // symlinks as 1, as in Git. `keep` applies the hidden-file setting.
   async countChangedLines(worktree, diffTarget, changes, seen, keep) {
-    const diffLines = parseNumstat(await git(worktree, ['diff', '--numstat', '-z', diffTarget]));
+    const diffLines = changes.some(change => change.status !== '?')
+      ? parseNumstat(await git(worktree, ['diff', '--numstat', '-z', diffTarget])) : new Map();
     const counted = [];
     for (const change of changes) {
       if (change.status !== '?') {
@@ -526,115 +569,210 @@ class WorktreeStore extends Events {
     return this.untrackedLineCache.get(key);
   }
 
-  // The plugin holds one subscription to detect deletion, even with no panel.
-  acquire() { if (++this.subscribers === 1) this.start(); }
-  release() { this.subscribers = Math.max(0, this.subscribers - 1); if (this.subscribers === 0) this.stop(); }
-
-  start() {
-    this.refresh();
-    this.intervalId = window.setInterval(() => this.refresh(), POLL_MS);
-    this.plugin.registerInterval(this.intervalId);
+  // The plugin keeps one subscription for deletion checks. Only open views
+  // need to poll for changes inside each checkout.
+  acquire() {
+    if (++this.subscribers === 1) {
+      // A slow diff must not delay recovery from a deleted worktree.
+      this.intervalId = window.setInterval(() =>
+        this.refresh({ details: this.subscribers > 1 && !this.refreshPromise }), POLL_MS);
+      this.plugin.registerInterval(this.intervalId);
+    } else if (this.subscribers === 2) {
+      this.refresh();
+    }
   }
+
+  release() { this.subscribers = Math.max(0, this.subscribers - 1); if (this.subscribers === 0) this.stop(); }
 
   stop() {
     if (this.intervalId) { window.clearInterval(this.intervalId); this.intervalId = null; }
   }
 
-  async refresh() {
-    if (this.refreshPromise) return this.refreshPromise;
-    this.refreshPromise = this.refreshOnce();
+  // Pickers and switches need a fresh list even while a diff is running.
+  async refresh({ details = true } = {}) {
+    if (!details) return this.refreshOnce(false);
+    const settings = this.plugin.settings;
+    const key = JSON.stringify([settings.repoPath, settings.showHiddenFiles, needsLineCounts(settings)]);
+    if (this.refreshPromise) {
+      if (key === this.refreshKey) return this.refreshPromise;
+      // A settings change needs a scan using the new options.
+      await this.refreshPromise;
+      if (!this.plugin.unloaded) return this.refresh();
+      return;
+    }
+    this.refreshKey = key;
+    this.refreshPromise = this.refreshOnce(true);
     try { await this.refreshPromise; } finally { this.refreshPromise = null; }
-    // Clear the query promise first: automatic switching uses the normal command,
-    // which refreshes the list again before touching editors or the adapter.
-    if (!this.staleSince) await this.plugin.autoSwitchDeletedWorktree?.();
   }
 
-  async refreshOnce() {
+  async refreshOnce(details) {
+    let state;
     try {
-      const repo = this.repoPath();
-      const wts = parseWorktrees(await git(repo, ['worktree', 'list', '--porcelain']));
-      if (!wts.length) throw new Error('no worktrees found');
-      const main = wts[0];
-      this.repositoryPath = main.path;
-      const base = main.branch || 'HEAD';
-      const rows = [];
+      this.listPromise ??= this.refreshList().finally(() => { this.listPromise = null; });
+      state = await this.listPromise;
+      if (this.plugin.unloaded) return;
+      // Switching rechecks the list, so release the list promise first.
+      await this.plugin.autoSwitchDeletedWorktree?.();
+      if (!details || this.plugin.unloaded) return;
+
       const untrackedSeen = new Set();
-      for (const wt of wts) {
-        // Git registrations can outlive external folder deletion.
-        if (wt.prunable || !fs.existsSync(wt.path) ||
-            (wt.path !== main.path && !wt.bare && !fs.existsSync(path.join(wt.path, '.git')))) continue;
-        if (wt.bare) { rows.push({ ...wt, isMain: false, changes: [], slice: wt.path }); continue; }
-        const isMain = wt.path === main.path;
-        try {
-          const status = await git(wt.path, ['status', '--porcelain', '-z']);
-          let baseSha = '';
-          if (!isMain && wt.branch) {
-            const key = `${wt.head}:${main.head}`;
-            if (!this.baseShaCache.has(key)) {
-              try {
-                this.baseShaCache.set(key, (await git(repo, ['merge-base', base, wt.branch])).trim());
-              } catch (error) {
-                // Exit 1 means unrelated histories. Compare that worktree with its own HEAD.
-                if (error.cause?.code !== 1) throw error;
-                this.baseShaCache.set(key, null);
-              }
-            }
-            baseSha = this.baseShaCache.get(key);
+      const settings = { ...this.plugin.settings };
+      state = this.state;
+      let pending = state.worktrees;
+      // An unchanged checkout keeps its row object across list polls. Match
+      // by object so a late result cannot restore a removed or replaced row.
+      // Retry moved heads once. Further changes wait for the next poll.
+      for (let pass = 0; pass < 2 && pending.length; pass++) {
+        const results = await mapWorktrees(pending, row => {
+          if (this.plugin.unloaded) return null;
+          return this.loadChanges(row, state, settings, untrackedSeen);
+        });
+        if (this.plugin.unloaded || state.repo !== this.state.repo) return;
+        const rows = [];
+        const retry = [];
+        for (const row of this.state.worktrees) {
+          const baseMoved = !row.isMain && row.branch && state.main.head !== this.state.main.head;
+          if (baseMoved || !results.has(row)) {
+            rows.push(row);
+            if (pass === 0) retry.push(row);
+          } else {
+            const updated = results.get(row);
+            if (updated) rows.push(updated); // May have been deleted during a query.
           }
-          const diffTarget = isMain ? 'HEAD' : (baseSha || 'HEAD');
-          const diff = parseNameStatus(await git(wt.path, ['diff', '--name-status', '-z', diffTarget]));
-          const changes = unionChanges(diff, parseUntracked(status))
-            .filter((change) => this.plugin.settings.showHiddenFiles || !isHiddenPath(change.path));
-          // Only the most-changed-file option needs line counts.
-          const largest = needsLineCounts(this.plugin.settings)
-            ? largestChange(await this.countChangedLines(wt.path, diffTarget, changes, untrackedSeen,
-              (file) => this.plugin.settings.showHiddenFiles || !isHiddenPath(file))) : null;
-          if (!this.commitInfoCache.has(wt.head)) {
-            const out = await git(wt.path, ['log', '-1', '--format=%ct%x00%s', wt.head]);
-            const sep = out.indexOf('\0');
-            invariant(sep > 0, `Unexpected git log output for ${wt.head}.`);
-            const ct = parseInt(out.slice(0, sep), 10);
-            this.commitInfoCache.set(wt.head, { ts: Number.isFinite(ct) ? ct * 1000 : null, subject: out.slice(sep + 1).trim() });
-          }
-          const commit = this.commitInfoCache.get(wt.head);
-          rows.push({
-            ...wt, isMain, changes, diffTarget,
-            commitTs: commit.ts,
-            commitSubject: commit.subject,
-            largestChange: largest,
-            createdTs: isMain ? null : await linkedWorktreeCreationTime(wt.path),
-            slice: JSON.stringify([wt.head, wt.branch, changes, diffTarget, largest]),
-          });
-        } catch (error) {
-          // Cleanup may race any of the Git queries, not just the first one.
-          if (!fs.existsSync(wt.path) || (!isMain && !fs.existsSync(path.join(wt.path, '.git')))) continue;
-          throw error;
         }
+        invariant(rows.some(row => row.path === this.state.main.path), 'The main checkout is unavailable.');
+        this.publish({ ...this.state, worktrees: rows }, true);
+        state = this.state;
+        pending = retry;
       }
-      invariant(rows.some(row => row.path === main.path), 'The main checkout is unavailable.');
       for (const key of this.untrackedLineCache.keys()) if (!untrackedSeen.has(key)) this.untrackedLineCache.delete(key);
-
-      const changedRows = new Set();
-      const newPaths = new Set(rows.map((r) => r.path));
-      for (const r of rows) if (this.slices.get(r.path) !== r.slice) changedRows.add(r.path);
-      for (const p of this.slices.keys()) if (!newPaths.has(p)) changedRows.add(p);
-      this.slices = new Map(rows.map((r) => [r.path, r.slice]));
-      this.state = { repo, base, main, worktrees: rows };
-      this.plugin.updateWorktreeStatus();
-
-      const wasStale = this.staleSince;
-      this.staleSince = null;
-      this.lastError = null;
-      if (changedRows.size || wasStale) this.trigger('change', changedRows);
-      this.trigger('presence'); // Refresh relative times without rebuilding rows.
     } catch (e) {
-      // Preserve the last successful state when a query fails.
+      if (this.plugin.unloaded || (state && state.repo !== this.state.repo)) return;
       this.staleSince = this.staleSince || Date.now();
-      this.lastError = e;
+      if (state) this.detailError = e;
+      else this.listError = e;
       this.trigger('presence');
     }
   }
 
+  async refreshList() {
+    const configured = this.plugin.settings.repoPath;
+    const repo = this.repoPath();
+    const wts = parseWorktrees(await git(repo, ['worktree', 'list', '--porcelain']));
+    invariant(wts.length, 'No worktrees found.');
+    const main = wts[0];
+    // Git registrations can outlive external folder deletion.
+    const present = wts.filter(wt => !wt.prunable &&
+      fs.existsSync(wt === main || wt.bare ? wt.path : path.join(wt.path, '.git')));
+    invariant(present[0] === main, 'The main checkout is unavailable.');
+    if (configured !== this.plugin.settings.repoPath) return this.refreshList();
+    this.repositoryPath = main.path;
+    const [creationTimes] = await Promise.all([
+      mapWorktrees(present, wt => wt === main || wt.bare ? null : linkedWorktreeCreationTime(wt.path)),
+      this.loadCommits(main.path, present),
+    ]);
+    if (this.plugin.unloaded) return;
+    if (configured !== this.plugin.settings.repoPath) return this.refreshList();
+
+    const previous = new Map(this.state?.worktrees.map(row => [row.path, row]));
+    const rows = present.map(wt => {
+      const createdTs = creationTimes.get(wt);
+      const identity = JSON.stringify([wt, createdTs]);
+      const old = previous.get(wt.path);
+      if (old?.identity === identity) return old;
+      const commit = this.commitInfoCache.get(wt.head);
+      const keep = wt.branch && old?.branch === wt.branch && old.createdTs === createdTs ? old : null;
+      const row = { ...wt, isMain: wt === main && !wt.bare, identity,
+        commitTs: commit?.ts, commitSubject: commit?.subject, changes: wt.bare ? [] : keep?.changes ?? null,
+        diffTarget: keep?.diffTarget, createdTs, largestChange: keep?.largestChange };
+      row.slice = rowSlice(row);
+      return row;
+    });
+    // Pin the original checkout. Stable sort keeps Git order for ties and
+    // puts unknown times last without using the date of an unrelated commit.
+    rows.sort((a, b) => Number(b.path === main.path) - Number(a.path === main.path) ||
+      (b.createdTs ?? 0) - (a.createdTs ?? 0));
+    if (!this.state || previous.size !== rows.length || rows.some((row, i) => row !== this.state.worktrees[i])) {
+      this.publish({ repo: this.repoPath(), main, base: main.branch || 'HEAD', worktrees: rows });
+    } else if (this.listError) this.publish(this.state);
+    else this.plugin.updateWorktreeStatus();
+    return this.state;
+  }
+
+  async loadCommits(repo, worktrees) {
+    const heads = new Set();
+    for (const wt of worktrees) {
+      if (wt.bare || this.commitInfoCache.has(wt.head)) continue;
+      invariant(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(wt.head), 'Invalid worktree HEAD.');
+      heads.add(wt.head);
+    }
+    // Bound argument length even on Windows. Shared heads only need one lookup.
+    const pending = [...heads];
+    for (let i = 0; i < pending.length; i += 256) {
+      const batch = pending.slice(i, i + 256);
+      const out = await git(repo, ['log', '--no-walk=unsorted', '--no-show-signature', '--format=%H%x00%ct%x00%s', '-z', ...batch, '--']);
+      const fields = out.split('\0');
+      invariant(fields.pop() === '' && fields.length === 3 * batch.length, 'Incomplete git log output.');
+      for (const [index, head] of batch.entries()) {
+        const time = fields[3 * index + 1];
+        invariant(fields[3 * index] === head && /^\d+$/.test(time), 'Unexpected git log output.');
+        this.commitInfoCache.set(head, { ts: Number(time) * 1000, subject: fields[3 * index + 2].trim() });
+      }
+    }
+  }
+
+  async loadChanges(row, { repo, main }, settings, untrackedSeen) {
+    if (row.bare) return row;
+    try {
+      const status = await git(row.path, ['status', '--porcelain', '-z']);
+      let diffTarget = 'HEAD';
+      if (!row.isMain && row.branch) {
+        const key = `${row.head}:${main.head}`;
+        if (row.head === main.head) this.baseShaCache.set(key, row.head);
+        if (!this.baseShaCache.has(key)) {
+          try {
+            this.baseShaCache.set(key, (await git(repo, ['merge-base', main.head || 'HEAD', row.head])).trim());
+          } catch (error) {
+            // Unrelated histories compare with the checkout's own HEAD.
+            if (error.cause?.code !== 1) throw error;
+            this.baseShaCache.set(key, null);
+          }
+        }
+        diffTarget = this.baseShaCache.get(key) || 'HEAD';
+      }
+      const diff = parseNameStatus(await git(row.path, ['diff', '--name-status', '-z', diffTarget]));
+      const keep = file => settings.showHiddenFiles || !isHiddenPath(file);
+      const changes = unionChanges(diff, parseUntracked(status)).filter(change => keep(change.path));
+      const largest = needsLineCounts(settings) && changes.length
+        ? largestChange(await this.countChangedLines(row.path, diffTarget, changes, untrackedSeen, keep)) : null;
+      const updated = { ...row, changes, diffTarget, largestChange: largest };
+      updated.slice = rowSlice(updated);
+      return updated;
+    } catch (error) {
+      // Cleanup may race any of the Git queries, not just the first one.
+      if (!fs.existsSync(row.path) || (!row.isMain && !fs.existsSync(path.join(row.path, '.git')))) return null;
+      throw error;
+    }
+  }
+
+  publish(state, details = false) {
+    const changedRows = new Set();
+    const slices = new Map();
+    for (const row of state.worktrees) {
+      if (this.slices.get(row.path) !== row.slice) changedRows.add(row.path);
+      slices.set(row.path, row.slice);
+    }
+    for (const p of this.slices.keys()) if (!slices.has(p)) changedRows.add(p);
+    this.slices = slices;
+    this.state = state;
+    this.plugin.updateWorktreeStatus();
+    const wasStale = this.staleSince;
+    if (details) this.detailError = null;
+    else this.listError = null;
+    if (!this.lastError) this.staleSince = null;
+    if (changedRows.size || (wasStale && !this.staleSince)) this.trigger('change', changedRows);
+    this.trigger('presence');
+  }
 }
 
 class WorktreeView extends ItemView {
@@ -667,6 +805,7 @@ class WorktreeView extends ItemView {
     el.empty();
     el.addClass('worktree-panel');
     this.rowEls.clear();
+    this.listKey = null;
     const header = el.createDiv({ cls: 'nav-header worktree-header' });
     this.repoNameEl = header.createSpan({ cls: 'worktree-view-branch' });
     this.liveEl = header.createSpan({ cls: 'worktree-view-fresh' });
@@ -682,10 +821,35 @@ class WorktreeView extends ItemView {
         new Notice(e.message);
       }).finally(() => this.renderRows(null));
     };
+    this.searchEl = controls.createEl('input', { attr: {
+      type: 'search', placeholder: 'Search worktrees…', 'aria-label': 'Search worktrees',
+    } });
+    this.searchEl.oninput = () => this.filterRows();
+    this.searchEl.onkeydown = (event) => {
+      if (event.key !== 'Escape' || !this.searchEl.value) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.searchEl.value = '';
+      this.filterRows();
+    };
     this.staleEl = el.createDiv({ cls: 'worktree-stale' });
     this.staleEl.hide();
     this.listEl = el.createDiv();
+    this.searchStatusEl = el.createDiv({ cls: 'worktree-footer', attr: { role: 'status' } });
+    this.searchStatusEl.hidden = true;
     this.footerEl = el.createDiv({ cls: 'worktree-footer' });
+  }
+
+  filterRows() {
+    const query = this.searchEl.value.trim().toLowerCase();
+    let count = 0;
+    for (const { row, rowEl } of this.rowEls.values()) {
+      rowEl.hidden = !matchesWorktree(row, query, this.plugin.settings);
+      if (!rowEl.hidden) count++;
+    }
+    this.footerEl.hidden = !!query;
+    this.searchStatusEl.hidden = !query;
+    if (query) this.searchStatusEl.setText(count ? `${count} of ${this.rowEls.size} worktrees` : 'No matching worktrees.');
   }
 
   renderRows(changedRows) {
@@ -693,16 +857,23 @@ class WorktreeView extends ItemView {
     if (!state) return;
     this.repoNameEl.setText(path.basename(state.repo));
     this.repoNameEl.setAttribute('title', path.basename(state.repo));
-    this.worktreeSelect.empty();
-    for (const row of state.worktrees.filter((wt) => !wt.bare)) {
-      this.worktreeSelect.createEl('option', { text: row.branch || `Detached ${row.head.slice(0, 8)}`, value: row.path });
+    // Finishing a scan must not reset a selector that's already open.
+    const listKey = JSON.stringify(state.worktrees.map(row => [row.path, branchLabel(row)]));
+    const listChanged = this.listKey !== listKey;
+    if (listChanged) {
+      this.listKey = listKey;
+      this.worktreeSelect.empty();
+      for (const row of state.worktrees.filter((wt) => !wt.bare)) {
+        this.worktreeSelect.createEl('option', { text: row.branch || `Detached ${row.head.slice(0, 8)}`, value: row.path });
+      }
     }
-    this.worktreeSelect.value = this.plugin.currentWorktreePath;
+    if (listChanged || !changedRows) this.worktreeSelect.value = this.plugin.currentWorktreePath;
     const keep = new Set();
     for (const row of state.worktrees) {
       keep.add(row.path);
       let elInfo = this.rowEls.get(row.path);
-      if (!elInfo || !changedRows || changedRows.has(row.path)) {
+      const showChanges = this.expandedPaths.has(row.path) || needsLineCounts(this.plugin.settings);
+      if (!elInfo || !changedRows || elInfo.row.identity !== row.identity || (showChanges && changedRows.has(row.path))) {
         const rowEl = elInfo ? elInfo.rowEl : this.listEl.createDiv({ cls: 'worktree-view-item' });
         rowEl.empty();
         elInfo = this.buildRow(rowEl, row, state);
@@ -710,11 +881,12 @@ class WorktreeView extends ItemView {
       } else {
         elInfo.row = row;
       }
-      this.listEl.appendChild(elInfo.rowEl); // appendChild keeps/repairs ordering
+      if (listChanged) this.listEl.appendChild(elInfo.rowEl);
     }
     for (const [p, info] of this.rowEls) {
       if (!keep.has(p)) { info.rowEl.remove(); this.rowEls.delete(p); }
     }
+    this.filterRows();
     this.patchPresence();
   }
 
@@ -778,6 +950,10 @@ class WorktreeView extends ItemView {
   }
 
   buildDetails(el, row, state) {
+    if (!row.changes) {
+      el.createDiv({ cls: 'worktree-view-meta', text: 'Loading changes…' });
+      return;
+    }
     if (row.changes.length === 0) {
       el.createDiv({ cls: 'worktree-view-meta', text: row.diffTarget === 'HEAD' ? 'No uncommitted changes.' : `No changes vs ${state.base}.` });
     }
@@ -818,10 +994,12 @@ class WorktreeView extends ItemView {
       this.liveEl.setText('● live');
     }
     let files = 0;
+    let loading = false;
     const now = Date.now();
     for (const row of state.worktrees) {
       const info = this.rowEls.get(row.path);
-      if (!row.isMain) files += row.changes.length;
+      if (!row.changes) loading = true;
+      else if (!row.isMain) files += row.changes.length;
       if (!info) continue;
       const commitAge = row.commitTs == null ? '' : `last commit ${relativeTime(Math.max(0, now - row.commitTs))} ago`;
       if (row.createdTs == null) {
@@ -833,7 +1011,8 @@ class WorktreeView extends ItemView {
       info.freshEl.setAttribute('title', row.createdTs == null ? '' : commitAge);
     }
     const count = Math.max(0, state.worktrees.length - 1);
-    this.footerEl.setText(`${files} file${files === 1 ? '' : 's'} changed across ${count} worktree${count === 1 ? '' : 's'}`);
+    this.footerEl.setText(loading ? 'Loading changes…' :
+      `${files} file${files === 1 ? '' : 's'} changed across ${count} worktree${count === 1 ? '' : 's'}`);
   }
 }
 
@@ -995,9 +1174,8 @@ class WorktreePicker extends SuggestModal {
   }
 
   getSuggestions(query) {
-    const q = query.toLowerCase();
-    return this.rows.filter((row) => [row.branch, row.path, row.commitSubject, row.largestChange?.path]
-      .filter(Boolean).join(' ').toLowerCase().includes(q));
+    const q = query.trim().toLowerCase();
+    return this.rows.filter(row => matchesWorktree(row, q, this.plugin.settings));
   }
 
   renderSuggestion(row, el) {
@@ -1067,8 +1245,10 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       }
     });
     this.updateWorktreeStatus();
-    await this.store.refresh();
-    if (!this.unloaded) this.store.acquire();
+    if (!this.unloaded) {
+      this.store.acquire();
+      await this.store.refresh({ details: false });
+    }
   }
 
   onunload() {
@@ -1086,8 +1266,10 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
   }
 
   async showWorktreePicker() {
-    await this.store.refresh();
-    invariant(this.store.state && !this.store.staleSince, this.store.lastError?.message || 'Cannot read the repository.');
+    const details = needsLineCounts(this.settings);
+    await this.store.refresh({ details });
+    const error = details ? this.store.lastError : this.store.listError;
+    invariant(this.store.state && !error, error?.message || 'Cannot read the repository.');
     new WorktreePicker(this.app, this, this.store.state.worktrees).open();
   }
 
@@ -1175,8 +1357,8 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       const startingTabs = this.captureWorktreeTabs();
       const savedTabs = this.tabSnapshot?.vault === sourceVault ? this.tabSnapshot.tabs : [];
       const snapshot = [...new Map([...savedTabs, ...startingTabs].map(tab => [tab.leaf, tab])).values()];
-      await this.store.refresh();
-      invariant(this.store.state && !this.store.staleSince, 'Refresh the worktree list before switching.');
+      await this.store.refresh({ details: false });
+      invariant(this.store.state && !this.store.listError, 'Refresh the worktree list before switching.');
       const target = this.store.state.worktrees.find((wt) => wt.path === row.path && !wt.bare);
       invariant(target, 'This worktree no longer exists.');
       invariant(fs.existsSync(target.path), 'The selected worktree was deleted. Choose another worktree.');
