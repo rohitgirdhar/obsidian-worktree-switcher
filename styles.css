@@ -198,38 +198,35 @@
 /* Editor change marks: a bar beside added or changed lines, a notch where
    lines were removed, and light tints on new text. */
 .worktree-diff-gutter { width: 7px; }
+/* CodeMirror forces gutters to display, so collapse the unused one instead. */
+.cm-editor:not(.worktree-has-diff) .worktree-diff-gutter { width: 0; overflow: hidden; }
 .worktree-diff-gutter .cm-gutterElement { padding: 0; }
 .worktree-diff-mark {
   position: relative;
   height: 100%;
   cursor: default;
 }
-.worktree-diff-mark.is-add::before,
-.worktree-diff-mark.is-mod::before {
-  content: '';
+.worktree-diff-bar {
   position: absolute;
   left: 2px;
   width: 3px;
-  top: 0;
+  top: -8px; /* Bridge list and heading margins. */
   bottom: 0;
 }
-.worktree-diff-mark.is-add::before { background-color: var(--color-green); }
-.worktree-diff-mark.is-mod::before { background-color: var(--color-blue); }
-.worktree-diff-mark:not(.is-start)::before { top: -8px; } /* Bridge list and heading margins. */
-.worktree-diff-mark.is-start::before { top: 2px; border-top-left-radius: 2px; border-top-right-radius: 2px; }
-.worktree-diff-mark.is-end::before { bottom: 2px; border-bottom-left-radius: 2px; border-bottom-right-radius: 2px; }
-.worktree-diff-mark.is-del-above::after,
-.worktree-diff-mark.is-del-below::after {
-  content: '';
+.worktree-diff-bar.is-add { background-color: var(--color-green); }
+.worktree-diff-bar.is-mod { background-color: var(--color-blue); }
+.worktree-diff-bar.is-start { top: 2px; border-top-left-radius: 2px; border-top-right-radius: 2px; }
+.worktree-diff-bar.is-end { bottom: 2px; border-bottom-left-radius: 2px; border-bottom-right-radius: 2px; }
+.worktree-diff-mark:hover .worktree-diff-bar { left: 1px; width: 5px; }
+.worktree-diff-notch {
   position: absolute;
   left: 0;
   border-left: 8px solid var(--color-red);
   border-top: 5px solid transparent;
   border-bottom: 5px solid transparent;
 }
-.worktree-diff-mark.is-del-above::after { top: -5px; }
-.worktree-diff-mark.is-del-below::after { bottom: -5px; }
-.worktree-diff-gutter .worktree-diff-mark:hover::before { left: 1px; width: 5px; }
+.worktree-diff-notch.is-above { top: -5px; }
+.worktree-diff-notch.is-below { bottom: -5px; }
 
 /* The shadow extends each tint a few pixels left of the text. */
 .markdown-source-view.mod-cm6 .cm-line.worktree-line-add {
@@ -249,8 +246,8 @@
   position: fixed;
   z-index: var(--layer-tooltip);
   max-width: min(460px, 80vw);
-  max-height: 260px;
-  overflow: auto;
+  max-height: 400px;
+  overflow: hidden; /* Long removals are cut to a few lines. */
   padding: 8px 10px;
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m);
@@ -266,6 +263,17 @@
   font-family: var(--font-interface);
   font-size: var(--font-ui-smaller);
   margin-bottom: 4px;
+}
+.worktree-diff-popover-section + .worktree-diff-popover-section {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+.worktree-diff-popover-more {
+  color: var(--text-muted);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-smaller);
+  margin-top: 4px;
 }
 .worktree-diff-popover-old {
   white-space: pre-wrap;

@@ -246,7 +246,7 @@ function pluginModule(overrides = {}) {
   const stub = () => ({});
   const codemirror = {
     StateField: { define: stub }, StateEffect: { define: stub }, RangeSet: { empty: {} },
-    EditorView: { decorations: { from: stub }, domEventHandlers: stub },
+    EditorView: { decorations: { from: stub }, editorAttributes: { from: stub } },
     Decoration: { none: {}, line: stub, mark: stub, set: stub }, ViewPlugin: { fromClass: stub },
     GutterMarker: class {}, gutter: stub,
   };
@@ -1631,4 +1631,55 @@ test('rollback reschedules autosave when an edit arrived while saving was paused
   await queuedSave();
   assert.equal(fs.readFileSync(path.join(f.sourceVault, 'note.md'), 'utf8'), 'Edit during a failed switch');
   assert.equal(fs.readFileSync(path.join(f.targetVault, 'note.md'), 'utf8'), 'Feature note');
+});
+
+test('editor highlights read the merge-base note once, through a symlinked vault', async (t) => {
+  const f = fixture(t);
+  const run = (cwd, ...args) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Test',
+    '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8', stdio: 'pipe' });
+  fs.writeFileSync(path.join(f.sourceVault, 'note.md'), '\uFEFFbase text\n');
+  run(f.sourceWorktree, 'init', '-b', 'main');
+  run(f.sourceWorktree, 'add', 'Notes/note.md');
+  run(f.sourceWorktree, 'commit', '-m', 'base');
+  fs.rmSync(f.targetWorktree, { recursive: true });
+  run(f.sourceWorktree, 'worktree', 'add', '-b', 'feature', f.targetWorktree);
+  fs.writeFileSync(path.join(f.targetWorktree, 'Notes', 'note.md'), 'branch text\n');
+  run(f.targetWorktree, 'commit', '-am', 'edit');
+  run(f.sourceWorktree, 'commit', '--allow-empty', '-m', 'main moves on');
+  const link = path.join(f.dir, 'linked-vault');
+  fs.symlinkSync(path.join(f.targetWorktree, 'Notes'), link);
+
+  const calls = [];
+  const { promisify } = require('node:util');
+  const realExec = promisify(require('node:child_process').execFile);
+  function execFile() {}
+  execFile[promisify.custom] = (command, args, options) => {
+    calls.push(args[1]);
+    assert.equal(options.env.GIT_NO_LAZY_FETCH, '1');
+    return realExec(command, args, options);
+  };
+  const Plugin = pluginModule({ child_process: { execFile } });
+  const plugin = Object.create(Plugin.prototype);
+  Object.assign(plugin, {
+    settings: { repoPath: f.sourceWorktree, editorDiff: 'gutter' },
+    app: { vault: { adapter: { getBasePath: () => link } } },
+    currentWorktreePath: fs.realpathSync(f.targetWorktree),
+    diffTexts: new Map(), diffBlobIds: new Map(),
+    updateWorktreeStatus() {}, async autoSwitchDeletedWorktree() {},
+  });
+  plugin.store = new Plugin.Store(plugin);
+  await plugin.store.refresh({ details: false });
+  calls.length = 0;
+
+  const base = await plugin.editorDiffBase('note.md');
+  assert.equal(base.text, 'base text\n', 'merge-base text without the byte order mark');
+  assert.equal(base.label, 'main');
+  assert.equal(base.mode, 'gutter');
+  assert.deepEqual(calls, ['merge-base', 'rev-parse', 'cat-file']);
+  const missing = await plugin.editorDiffBase('new.md');
+  assert.equal(missing.text, '', 'a note absent from the base compares with empty text');
+  calls.length = 0;
+  assert.deepEqual(await plugin.editorDiffBase('note.md'), base);
+  assert.equal((await plugin.editorDiffBase('new.md')).key, missing.key);
+  assert.deepEqual(calls, [], 'repeat lookups reuse cached blob ids and text');
 });

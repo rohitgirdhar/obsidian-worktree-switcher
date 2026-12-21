@@ -96,8 +96,10 @@ words in edited lines are highlighted. Hover a mark to see the text main had,
 with removed words struck through. The marks follow your edits as you type. In
 the main checkout, marks compare with the last commit.
 
-Marks appear in Live Preview and Source mode, not Reading view. Set **Changes
-in the editor** in plugin settings to show gutter marks only or turn them off.
+Marks appear in Live Preview and Source mode, not Reading view. A note renamed
+on the branch shows as new, because marks compare the same path in main. Set
+**Changes in the editor** in plugin settings to show gutter marks only or turn
+them off.
 
 ## Deleted worktrees and compatibility
 

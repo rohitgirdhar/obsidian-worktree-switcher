@@ -30,7 +30,7 @@ function lcsLength(a, b) {
 
 test('sequence diffs rebuild the new sequence with the fewest edits', () => {
   let seed = 7;
-  const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const random = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) / 2 ** 32;
   for (let run = 0; run < 2000; run++) {
     const a = Array.from({ length: Math.floor(random() * 14) }, () => Math.floor(random() * 4));
     const b = Array.from({ length: Math.floor(random() * 14) }, () => Math.floor(random() * 4));
@@ -59,6 +59,11 @@ test('line hunks classify added, removed and edited lines by their new position'
   assert.deepEqual(diffHunks('same\r\ntext\r\n', 'same\ntext\n'), [], 'line endings do not count as changes');
   // A note missing from the base compares with empty text: every line is new.
   assert.deepEqual(diffHunks('', 'new note\n'), [{ kind: 'add', from: 0, to: 1, oldFrom: 0, oldLines: [] }]);
+  assert.deepEqual(diffHunks('', 'title\n\nbody'), [{ kind: 'add', from: 0, to: 3, oldFrom: 0, oldLines: [] }]);
+  assert.deepEqual(diffHunks('a\nb\n', ''), [{ kind: 'del', from: 0, to: 0, oldFrom: 0, oldLines: ['a', 'b'] }]);
+  // Removals on both sides of a surviving line stay separate.
+  assert.deepEqual(diffHunks('one\ntwo\nthree', 'two').map(h => [h.kind, h.from, h.oldLines]),
+    [['del', 0, ['one']], ['del', 1, ['three']]]);
 });
 
 test('word diffs mark whole words and join changes split only by spaces', () => {
@@ -69,7 +74,11 @@ test('word diffs mark whole words and join changes split only by spaces', () => 
   assert.deepEqual(added.map(([a, b]) => after.slice(a, b)), [', without retraining']);
   const joined = diffWords('a b c', 'a x y c');
   assert.deepEqual(joined.added.map(([a, b]) => 'a x y c'.slice(a, b)), ['x y']);
-  assert.deepEqual(diffWords('same words', 'same  words'), { removed: [], added: [] });
+  const spacing = diffWords('same words', 'same  words');
+  assert.deepEqual([spacing.removed, spacing.added], [[], []]);
+  // Combining marks stay inside their word.
+  const hindi = diffWords('नमस्ते दुनिया', 'नमस्ते दोस्त');
+  assert.deepEqual(hindi.added.map(([a, b]) => 'नमस्ते दोस्त'.slice(a, b)), ['दोस्त']);
 });
 
 test('mostly new lines are marked whole while lightly edited lines keep word marks', () => {
