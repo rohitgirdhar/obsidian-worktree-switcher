@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.10, 2026-12-21
+
+Open notes in a linked worktree now mark what the branch changed since it
+split from main. A green bar and tint mark new lines, a blue bar marks edited
+lines with their new words highlighted, and a red notch marks removed lines.
+Hover a mark to see main's text, with removed words struck through. Marks
+follow your typing and cover rendered tables. In the main checkout they
+compare with the last commit. Choose gutter marks only, or turn marks off,
+with the Changes in the editor setting.
+
 ## 0.0.9, 2026-12-15
 
 Keep the main checkout first and sort linked worktrees newest first by

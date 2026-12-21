@@ -5,7 +5,7 @@
 Switch Obsidian's notes and file tree between Git worktrees in the same window.
 Inspect changed files, read diffs, and preview Markdown.
 
-[Download 0.0.9](https://github.com/rohitgirdhar/obsidian-worktree-switcher/releases/tag/0.0.9)
+[Download 0.0.10](https://github.com/rohitgirdhar/obsidian-worktree-switcher/releases/tag/0.0.10)
 
 ![Animated demo: create a worktree, edit hello.md, and switch Obsidian in the same window](assets/demo.gif)
 
@@ -85,6 +85,22 @@ The plugin only runs read-only Git queries. It does not create worktrees, commit
 push, merge, delete worktrees, or create pull requests. For unrelated histories,
 the change list compares the worktree against its own HEAD.
 
+## Changes in the editor
+
+![Animated demo: switch to a worktree, hover change marks, type, and switch back to main](assets/editor-highlights.gif)
+
+In a linked worktree, open notes mark what the branch changed since it split
+from main. A green bar marks new lines and a blue bar marks edited lines. A red
+notch marks where lines were removed. New lines get a light green tint, and new
+words in edited lines are highlighted. Hover a mark to see the text main had,
+with removed words struck through. The marks follow your edits as you type. In
+the main checkout, marks compare with the last commit.
+
+Marks appear in Live Preview and Source mode, not Reading view. A note renamed
+on the branch shows as new, because marks compare the same path in main. Set
+**Changes in the editor** in plugin settings to show gutter marks only or turn
+them off.
+
 ## Deleted worktrees and compatibility
 
 If another tool deletes the current worktree, the plugin detects it on its next
@@ -124,7 +140,10 @@ configured repository, including worktrees outside the open vault. It enumerates
 vault paths to refresh Obsidian's file tree. If the active worktree is deleted,
 it can write open text buffers to `.obsidian/worktree-recovery/` in the original
 vault. Previews stay inside the selected worktree. Folder icons ask the operating
-system to reveal that worktree. The plugin has no telemetry or network requests.
+system to reveal that worktree. The plugin has no telemetry or network requests
+of its own. In a partial clone, Git may download objects the change list needs,
+as any `git diff` would. Editor marks never download; a note whose base isn't
+downloaded shows no marks.
 Markdown rendering uses Obsidian's normal renderer and plugin behavior.
 
 Previews reject paths and symlinks that resolve outside the selected worktree.
