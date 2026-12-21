@@ -549,11 +549,14 @@ function diffWords(oldText, newText, limit = DIFF_EDIT_LIMIT) {
     if (last && /^\s*$/.test(tokens.slice(last.to, from).join(''))) last.to = to;
     else list.push({ from, to });
   };
+  const regions = diffSequences(a, b, limit);
+  // A lone insertion or removal needs no search, so it costs almost nothing.
+  const searched = !(regions.length === 1 && (regions[0][0] === regions[0][1] || regions[0][2] === regions[0][3]));
   let cost = 0;
-  for (const [aFrom, aTo, bFrom, bTo] of diffSequences(a, b, limit)) {
+  for (const [aFrom, aTo, bFrom, bTo] of regions) {
     push(removed, a, aAt, aFrom, aTo);
     push(added, b, bAt, bFrom, bTo);
-    cost += aTo - aFrom + bTo - bFrom;
+    if (searched) cost += aTo - aFrom + bTo - bFrom;
   }
   const chars = (list, at) => list.map(({ from, to }) => [at[from], at[to]]);
   return { removed: chars(removed, aAt), added: chars(added, bAt), cost: Math.max(cost, 1) };
@@ -1664,6 +1667,7 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
 
     this.diffTexts = new Map(); // blob id -> text
     this.diffBlobIds = new Map(); // `${commit}:${path}` -> blob id, or null when absent
+    this.diffErrors = new Set(); // base lookup failures already logged
     this.registerEditorExtension(editorDiffExtension());
     for (const event of ['file-open', 'layout-change']) {
       this.registerEvent(this.app.workspace.on(event, () => this.scheduleEditorDiffs()));
@@ -1740,9 +1744,15 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       let base = null;
       if (this.settings.editorDiff !== 'off') {
         try {
-          base = await this.editorDiffBase(file);
+          base = await this.editorDiffBase(file, cm.state.field(diffField, false)?.base);
         } catch (error) {
-          console.error('Worktree Switcher: cannot read the base of', file, error);
+          // Polls retry a missing base; report each distinct failure once.
+          const seen = `${file}\0${error.message}`;
+          if (!this.diffErrors.has(seen)) {
+            if (this.diffErrors.size > 256) this.diffErrors.clear();
+            this.diffErrors.add(seen);
+            console.error('Worktree Switcher: cannot read the base of', file, error);
+          }
         }
       }
       if (generation !== this.editorDiffGeneration || this.unloaded || this.switching) return;
@@ -1753,7 +1763,9 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
     }
   }
 
-  async editorDiffBase(file) {
+  // `previous` is the editor's current base, reused when nothing changed so
+  // many open notes don't overflow the text cache on every refresh.
+  async editorDiffBase(file, previous = null) {
     const state = this.store.state;
     const row = state?.worktrees.find((r) => r.path === this.currentWorktreePath);
     if (!row || row.bare) return null;
@@ -1776,6 +1788,9 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       this.diffBlobIds.set(spec, match ? match[1] : null);
     }
     const blob = this.diffBlobIds.get(spec);
+    const mode = this.settings.editorDiff;
+    const key = `${blob || 'new'}:${label}:${mode}`;
+    if (previous?.key === key) return previous;
     let text = '';
     if (blob) {
       if (!this.diffTexts.has(blob)) {
@@ -1786,8 +1801,7 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       }
       text = this.diffTexts.get(blob);
     }
-    const mode = this.settings.editorDiff;
-    return { key: `${blob || 'new'}:${label}:${mode}`, text, label, mode };
+    return { key, text, label, mode };
   }
 
   updateWorktreeStatus() {

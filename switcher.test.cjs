@@ -1683,4 +1683,5 @@ test('editor highlights read the merge-base note once, through a symlinked vault
   assert.deepEqual(await plugin.editorDiffBase('note.md'), base);
   assert.equal((await plugin.editorDiffBase('new.md')).key, missing.key);
   assert.deepEqual(calls, [], 'repeat lookups reuse cached blob ids and text');
+  assert.equal(await plugin.editorDiffBase('note.md', base), base, 'an unchanged editor keeps its base');
 });
