@@ -236,16 +236,24 @@ function pluginModule(overrides = {}) {
   const vm = require('node:vm');
   const shim = Object.fromEntries(['Plugin', 'ItemView', 'PluginSettingTab', 'Setting',
     'SuggestModal', 'MarkdownRenderer'].map(name => [name, class {}]));
-  shim.Events = class { trigger() {} };
+  shim.Events = class { trigger() {} on() {} };
   shim.Notice = class { hide() {} };
   shim.addIcon = () => {};
   shim.setIcon = () => {};
   if (overrides.SuggestModal) shim.SuggestModal = overrides.SuggestModal;
   if (overrides.Setting) shim.Setting = overrides.Setting;
+  // Obsidian supplies CodeMirror at runtime; these tests never build an editor.
+  const stub = () => ({});
+  const codemirror = {
+    StateField: { define: stub }, StateEffect: { define: stub }, RangeSet: { empty: {} },
+    EditorView: { decorations: { from: stub }, domEventHandlers: stub },
+    Decoration: { none: {}, line: stub, mark: stub, set: stub }, ViewPlugin: { fromClass: stub },
+    GutterMarker: class {}, gutter: stub,
+  };
   const module = { exports: {} };
   vm.runInNewContext('(function(){' + fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8') +
     '\nmodule.exports.Store = WorktreeStore; module.exports.SettingTab = WorktreeSettingTab; module.exports.View = WorktreeView;})()', {
-      require: name => name === 'obsidian' ? shim : overrides[name] || require(name), module, console,
+      require: name => name === 'obsidian' ? shim : name.startsWith('@codemirror/') ? codemirror : overrides[name] || require(name), module, console,
       document: { body: { addClass() {}, removeClass() {} } },
       window: overrides.window,
     });
@@ -743,11 +751,13 @@ test('startup, the picker and closed-panel polls skip file scans and still detec
   }, window: {
     setInterval(callback, ms) { assert.equal(ms, 4000); timers.set(1, callback); return 1; },
     clearInterval(id) { timers.delete(id); },
+    setTimeout() { return 0; }, clearTimeout() {},
   } });
   const plugin = Object.create(Plugin.prototype);
+  f.vault.on = () => {};
   Object.assign(plugin, { app: { vault: f.vault, metadataCache: f.cache,
     workspace: { on() {}, iterateAllLeaves() {} } },
-    async loadData() { return {}; }, registerDomEvent() {}, registerView() {}, registerEvent() {},
+    async loadData() { return {}; }, registerDomEvent() {}, registerView() {}, registerEvent() {}, registerEditorExtension() {},
     addSettingTab() {}, addRibbonIcon() {}, addCommand() {}, registerInterval() {},
     addStatusBarItem() { return { addClass() {}, setAttribute() {}, setText() {} }; } });
   await plugin.onload();

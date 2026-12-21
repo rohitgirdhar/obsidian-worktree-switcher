@@ -85,6 +85,20 @@ The plugin only runs read-only Git queries. It does not create worktrees, commit
 push, merge, delete worktrees, or create pull requests. For unrelated histories,
 the change list compares the worktree against its own HEAD.
 
+## Changes in the editor
+
+![Animated demo: switch to a worktree, hover change marks, type, and switch back to main](assets/editor-highlights.gif)
+
+In a linked worktree, open notes mark what the branch changed since it split
+from main. A green bar marks new lines and a blue bar marks edited lines. A red
+notch marks where lines were removed. New lines get a light green tint, and new
+words in edited lines are highlighted. Hover a mark to see the text main had,
+with removed words struck through. The marks follow your edits as you type. In
+the main checkout, marks compare with the last commit.
+
+Marks appear in Live Preview and Source mode, not Reading view. Set **Changes
+in the editor** in plugin settings to show gutter marks only or turn them off.
+
 ## Deleted worktrees and compatibility
 
 If another tool deletes the current worktree, the plugin detects it on its next

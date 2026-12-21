@@ -194,3 +194,87 @@
 
 /* Prevent edits while editors are paused and the tree is redirected. */
 .worktree-is-switching .workspace { pointer-events: none; }
+
+/* Editor change marks: a bar beside added or changed lines, a notch where
+   lines were removed, and light tints on new text. */
+.worktree-diff-gutter { width: 7px; }
+.worktree-diff-gutter .cm-gutterElement { padding: 0; }
+.worktree-diff-mark {
+  position: relative;
+  height: 100%;
+  cursor: default;
+}
+.worktree-diff-mark.is-add::before,
+.worktree-diff-mark.is-mod::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  width: 3px;
+  top: 0;
+  bottom: 0;
+}
+.worktree-diff-mark.is-add::before { background-color: var(--color-green); }
+.worktree-diff-mark.is-mod::before { background-color: var(--color-blue); }
+.worktree-diff-mark:not(.is-start)::before { top: -8px; } /* Bridge list and heading margins. */
+.worktree-diff-mark.is-start::before { top: 2px; border-top-left-radius: 2px; border-top-right-radius: 2px; }
+.worktree-diff-mark.is-end::before { bottom: 2px; border-bottom-left-radius: 2px; border-bottom-right-radius: 2px; }
+.worktree-diff-mark.is-del-above::after,
+.worktree-diff-mark.is-del-below::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  border-left: 8px solid var(--color-red);
+  border-top: 5px solid transparent;
+  border-bottom: 5px solid transparent;
+}
+.worktree-diff-mark.is-del-above::after { top: -5px; }
+.worktree-diff-mark.is-del-below::after { bottom: -5px; }
+.worktree-diff-gutter .worktree-diff-mark:hover::before { left: 1px; width: 5px; }
+
+/* The shadow extends each tint a few pixels left of the text. */
+.markdown-source-view.mod-cm6 .cm-line.worktree-line-add {
+  background-color: rgba(var(--color-green-rgb), 0.1);
+  box-shadow: -6px 0 0 rgba(var(--color-green-rgb), 0.1);
+}
+.markdown-source-view.mod-cm6 .cm-line.worktree-line-mod {
+  background-color: rgba(var(--color-blue-rgb), 0.05);
+  box-shadow: -6px 0 0 rgba(var(--color-blue-rgb), 0.05);
+}
+.worktree-word-add {
+  background-color: rgba(var(--color-green-rgb), 0.22);
+  border-radius: 2px;
+}
+
+.worktree-diff-popover {
+  position: fixed;
+  z-index: var(--layer-tooltip);
+  max-width: min(460px, 80vw);
+  max-height: 260px;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background-color: var(--background-primary);
+  box-shadow: var(--shadow-s);
+  font-family: var(--font-text);
+  font-size: var(--font-ui-medium);
+  line-height: 1.5;
+  pointer-events: none;
+}
+.worktree-diff-popover-title {
+  color: var(--text-muted);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-smaller);
+  margin-bottom: 4px;
+}
+.worktree-diff-popover-old {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-normal);
+}
+.worktree-word-del {
+  background-color: rgba(var(--color-red-rgb), 0.18);
+  text-decoration: line-through;
+  text-decoration-color: rgba(var(--color-red-rgb), 0.6);
+  border-radius: 2px;
+}

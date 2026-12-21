@@ -44,7 +44,7 @@ const execFileP = promisify(execFile);
 // ---------------- pure core (tested via `node --test`) ----------------
 
 async function git(cwd, args) {
-  const readOnly = new Set(['status', 'diff', 'log', 'rev-parse', 'merge-base']);
+  const readOnly = new Set(['status', 'diff', 'log', 'rev-parse', 'merge-base', 'cat-file']);
   invariant(Array.isArray(args) && args.length > 0 &&
     (readOnly.has(args[0]) || (args[0] === 'worktree' && args[1] === 'list')),
     'Worktree Switcher only runs read-only Git queries.');
@@ -438,8 +438,162 @@ function worktreeLineHover(row, mode, text) {
   return detail === row.path ? row.path : `${detail}\n${row.path}`;
 }
 
+// ---------------- editor change highlights ----------------
+
+// Above this many edits a region counts as rewritten as a whole, which bounds
+// the time and memory of a diff that runs while the user types.
+const DIFF_EDIT_LIMIT = 2000;
+
+// Myers diff over two arrays of comparable values. Returns the changed
+// regions as [aFrom, aTo, bFrom, bTo], half-open, in order.
+function diffSequences(a, b, limit = DIFF_EDIT_LIMIT) {
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
+  const n = endA - start;
+  const m = endB - start;
+  if (!n && !m) return [];
+  if (!n || !m) return [[start, endA, start, endB]];
+  const max = Math.min(n + m, limit);
+  const offset = max + 1;
+  const v = new Int32Array(2 * max + 3);
+  const trace = [];
+  let done = -1;
+  for (let d = 0; d <= max && done < 0; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? v[offset + k + 1] : v[offset + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && a[start + x] === b[start + y]) { x++; y++; }
+      v[offset + k] = x;
+      if (x >= n && y >= m) { done = d; break; }
+    }
+    trace.push(v.slice(offset - d, offset + d + 1));
+  }
+  if (done < 0) return [[start, endA, start, endB]];
+  // Walk back from the end, recording each edit as one changed element.
+  const edits = []; // [x, y, isInsert] in reverse order
+  let x = n;
+  let y = m;
+  for (let d = done; d > 0; d--) {
+    const prev = trace[d - 1];
+    const k = x - y;
+    const at = (kk) => prev[kk + d - 1];
+    const down = k === -d || (k !== d && at(k - 1) < at(k + 1));
+    const prevK = down ? k + 1 : k - 1;
+    const prevX = at(prevK);
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) { x--; y--; }
+    edits.push(down ? [x, y - 1, true] : [x - 1, y, false]);
+    x = prevX;
+    y = prevY;
+  }
+  // A deletion removes a[ax] at position by in b; an insertion adds b[by] at
+  // position ax in a. Adjacent edits join one region.
+  const regions = [];
+  for (let i = edits.length - 1; i >= 0; i--) {
+    const [ex, ey, insert] = edits[i];
+    const ax = start + ex;
+    const by = start + ey;
+    const last = regions[regions.length - 1];
+    if (last && last[1] === ax && last[3] === by) {
+      if (insert) last[3]++;
+      else last[1]++;
+    } else {
+      regions.push(insert ? [ax, ax, by, by + 1] : [ax, ax + 1, by, by]);
+    }
+  }
+  return regions;
+}
+
+function splitLines(text) {
+  return text.replace(/\r\n?/g, '\n').split('\n');
+}
+
+// Splits prose into words, runs of whitespace and single punctuation marks.
+function wordTokens(text) {
+  return text.match(/\s+|[\p{L}\p{N}_'’]+|[^\s\p{L}\p{N}_]/gu) || [];
+}
+
+// Character ranges of `oldText` removed and of `newText` inserted, at word
+// granularity. Changes separated only by whitespace merge into one range.
+function diffWords(oldText, newText) {
+  const a = wordTokens(oldText);
+  const b = wordTokens(newText);
+  const offsets = (tokens) => {
+    const at = [0];
+    for (const token of tokens) at.push(at[at.length - 1] + token.length);
+    return at;
+  };
+  const aAt = offsets(a);
+  const bAt = offsets(b);
+  invariant(aAt[a.length] === oldText.length && bAt[b.length] === newText.length, 'Word tokens must cover the text.');
+  const removed = [];
+  const added = [];
+  const push = (list, tokens, at, from, to) => {
+    while (from < to && /^\s+$/.test(tokens[from])) from++;
+    while (to > from && /^\s+$/.test(tokens[to - 1])) to--;
+    if (from >= to) return;
+    const last = list[list.length - 1];
+    if (last && /^\s*$/.test(tokens.slice(last.to, from).join(''))) last.to = to;
+    else list.push({ from, to });
+  };
+  for (const [aFrom, aTo, bFrom, bTo] of diffSequences(a, b)) {
+    push(removed, a, aAt, aFrom, aTo);
+    push(added, b, bAt, bFrom, bTo);
+  }
+  const chars = (list, at) => list.map(({ from, to }) => [at[from], at[to]]);
+  return { removed: chars(removed, aAt), added: chars(added, bAt) };
+}
+
+// Line-level changes from `baseText` to `text`. Each hunk names its lines in
+// the new text (0-based, half-open) and keeps the old lines it replaced:
+//   add: new lines only; del: old lines only, shown at the boundary before
+//   line `from`; mod: old lines rewritten as new ones.
+function diffHunks(baseText, text) {
+  const oldLines = splitLines(baseText);
+  const newLines = splitLines(text);
+  // Line identity by integer keeps the inner loop cheap.
+  const ids = new Map();
+  const key = (line) => { let id = ids.get(line); if (id === undefined) ids.set(line, id = ids.size); return id; };
+  const a = oldLines.map(key);
+  const b = newLines.map(key);
+  const hunks = [];
+  for (const [aFrom, aTo, bFrom, bTo] of diffSequences(a, b)) {
+    const kind = aFrom === aTo ? 'add' : bFrom === bTo ? 'del' : 'mod';
+    hunks.push({ kind, from: bFrom, to: bTo, oldFrom: aFrom, oldLines: oldLines.slice(aFrom, aTo) });
+  }
+  return hunks;
+}
+
+// Splits a rewritten block's inserted word ranges by line. A line that is
+// mostly new reads better as one added line than as a patchwork of words;
+// lines without text have nothing to mark. Returns one entry per line:
+//   { kind: 'blank' | 'new' | 'edited', words: [[from, to], ...] }
+// with word offsets relative to the line.
+function lineHighlights(lines, added) {
+  const visible = (text) => text.replace(/\s+/g, '').length;
+  let start = 0;
+  return lines.map((line) => {
+    const end = start + line.length;
+    const words = [];
+    for (const [from, to] of added) {
+      const a = Math.max(from, start);
+      const b = Math.min(to, end);
+      if (a < b) words.push([a - start, b - start]);
+    }
+    start = end + 1;
+    const total = visible(line);
+    if (!total) return { kind: 'blank', words: [] };
+    const changed = words.reduce((sum, [a, b]) => sum + visible(line.slice(a, b)), 0);
+    return changed / total > 0.6 ? { kind: 'new', words: [] } : { kind: 'edited', words };
+  });
+}
+
 if (!obsidian) {
   module.exports = {
+    diffSequences, diffWords, diffHunks, lineHighlights, splitLines,
     git, parseNameStatus, parseStatusZ, unionChanges, readWorktreeFile,
     resolveWorktreeVault, isHiddenPath, preserveDeletedWorktreeBuffers,
     scanWorktreeVault, rebaseWorktreeVault, worktreeLine, worktreeTitle, parseNumstat, largestChange,
@@ -450,6 +604,225 @@ if (!obsidian) {
 // ---------------- Obsidian layer ----------------
 
 const { Plugin, ItemView, PluginSettingTab, Setting, SuggestModal, Events, MarkdownRenderer, Notice, setIcon, addIcon } = obsidian;
+const { StateField, StateEffect, RangeSet } = require('@codemirror/state');
+const { EditorView, Decoration, ViewPlugin, GutterMarker, gutter } = require('@codemirror/view');
+
+const EDITOR_DIFF_MODES = {
+  highlight: 'Gutter and text highlights',
+  gutter: 'Gutter marks only',
+  off: 'Off',
+};
+const DEFAULT_EDITOR_DIFF = 'highlight';
+
+// What an editor compares with: { key, text, label, mode } or null for none.
+const setDiffBase = StateEffect.define();
+const setDiffResult = StateEffect.define();
+
+const diffField = StateField.define({
+  create: () => ({ base: null, hunks: [], decorations: Decoration.none, markers: RangeSet.empty }),
+  update(value, tr) {
+    let next = value;
+    for (const effect of tr.effects) {
+      if (effect.is(setDiffBase)) {
+        next = { ...next, base: effect.value };
+        if (!effect.value) next = { ...next, hunks: [], decorations: Decoration.none, markers: RangeSet.empty };
+      } else if (effect.is(setDiffResult)) {
+        next = { ...next, ...effect.value };
+      }
+    }
+    // Keep marks on their text while the next diff waits for typing to pause.
+    if (tr.docChanged && next === value) {
+      next = { ...next, decorations: next.decorations.map(tr.changes), markers: next.markers.map(tr.changes) };
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field, (value) => value.decorations),
+});
+
+class DiffMarker extends GutterMarker {
+  constructor(cls) {
+    super();
+    this.cls = cls;
+  }
+
+  eq(other) { return other.cls === this.cls; }
+
+  toDOM() {
+    const el = document.createElement('div');
+    el.className = `worktree-diff-mark ${this.cls}`;
+    return el;
+  }
+}
+
+const lineDecorations = {
+  new: Decoration.line({ class: 'worktree-line-add' }),
+  edited: Decoration.line({ class: 'worktree-line-mod' }),
+};
+const wordDecoration = Decoration.mark({ class: 'worktree-word-add' });
+
+// Builds decorations and gutter markers for hunks against the current doc.
+function diffDisplay(doc, hunks, mode) {
+  const decorations = [];
+  const marks = new Map(); // line number -> classes
+  const mark = (lineNo, cls) => {
+    const set = marks.get(lineNo) || new Set();
+    set.add(cls);
+    marks.set(lineNo, set);
+  };
+  for (const hunk of hunks) {
+    if (hunk.kind === 'del') {
+      // Mark the boundary where the removed lines used to be.
+      if (hunk.from < doc.lines) mark(hunk.from + 1, 'is-del-above');
+      else mark(doc.lines, 'is-del-below');
+      continue;
+    }
+    const lines = [];
+    for (let n = hunk.from + 1; n <= hunk.to; n++) lines.push(doc.line(n).text);
+    let perLine;
+    if (hunk.kind === 'mod') {
+      const words = diffWords(hunk.oldLines.join('\n'), lines.join('\n'));
+      hunk.removedWords = words.removed;
+      perLine = lineHighlights(lines, words.added);
+    } else {
+      perLine = lines.map((text) => ({ kind: text.trim() ? 'new' : 'blank', words: [] }));
+    }
+    perLine.forEach(({ kind, words }, i) => {
+      const n = hunk.from + 1 + i;
+      const from = doc.line(n).from;
+      if (mode === 'highlight' && kind !== 'blank') {
+        decorations.push(lineDecorations[kind].range(from));
+        for (const [a, b] of words) decorations.push(wordDecoration.range(from + a, from + b));
+      }
+      // Blank lines keep the bar of the change around them.
+      mark(n, kind === 'edited' || (kind === 'blank' && hunk.kind === 'mod') ? 'is-mod' : 'is-add');
+      if (i === 0) mark(n, 'is-start');
+      if (i === perLine.length - 1) mark(n, 'is-end');
+    });
+  }
+  const markers = [...marks.entries()].sort((a, b) => a[0] - b[0])
+    .map(([n, classes]) => new DiffMarker([...classes].sort().join(' ')).range(doc.line(n).from));
+  return { hunks, decorations: Decoration.set(decorations, true), markers: RangeSet.of(markers) };
+}
+
+// The hunk whose removed text a gutter mark on this line should show.
+function hunkAtLine(hunks, lineNo, lines) {
+  const index = lineNo - 1;
+  return hunks.find(h => h.kind === 'mod' && index >= h.from && index < h.to) ||
+    hunks.find(h => h.kind === 'del' && (h.from === index || (h.from >= lines && index === lines - 1))) ||
+    hunks.find(h => h.kind === 'add' && index >= h.from && index < h.to) || null;
+}
+
+class DiffPopover {
+  constructor() { this.el = null; this.hunk = null; }
+
+  show(hunk, base, view, gutterEl) {
+    if (this.hunk === hunk && this.el) return;
+    this.hide();
+    this.hunk = hunk;
+    const el = this.el = document.body.createDiv({ cls: 'worktree-diff-popover' });
+    const lines = hunk.kind === 'add' ? hunk.to - hunk.from : hunk.oldLines.length;
+    const noun = lines === 1 ? 'line' : 'lines';
+    el.createDiv({ cls: 'worktree-diff-popover-title', text:
+      hunk.kind === 'add' ? `${lines} ${noun} added since ${base.label}` :
+      hunk.kind === 'del' ? `${lines} ${noun} removed since ${base.label}` : `Changed since ${base.label}. It was:` });
+    if (hunk.kind !== 'add') {
+      const body = el.createDiv({ cls: 'worktree-diff-popover-old' });
+      const old = hunk.oldLines.join('\n');
+      const removed = hunk.kind === 'mod' && hunk.removedWords ? hunk.removedWords : [[0, old.length]];
+      let at = 0;
+      for (const [from, to] of removed) {
+        if (from > at) body.appendText(old.slice(at, from));
+        body.createSpan({ cls: 'worktree-word-del', text: old.slice(from, to) });
+        at = to;
+      }
+      if (at < old.length) body.appendText(old.slice(at));
+    }
+    // Sit above a change so its new text stays readable, or below it when it
+    // starts near the top of the window. Removed text opens below its notch.
+    const doc = view.state.doc;
+    const block = (n) => view.lineBlockAt(doc.line(Math.min(Math.max(n, 1), doc.lines)).from);
+    let top;
+    let bottom;
+    if (hunk.kind === 'del') {
+      top = bottom = hunk.from < doc.lines ? block(hunk.from + 1).top : block(doc.lines).bottom;
+    } else {
+      top = block(hunk.from + 1).top;
+      bottom = block(hunk.to).bottom;
+    }
+    top += view.documentTop;
+    bottom += view.documentTop;
+    const height = el.offsetHeight;
+    const above = top - height - 6;
+    const y = hunk.kind !== 'del' && above >= 8 ? above : Math.min(bottom + 6, window.innerHeight - height - 8);
+    el.style.left = `${Math.round(gutterEl.getBoundingClientRect().right + 12)}px`;
+    el.style.top = `${Math.max(8, Math.round(y))}px`;
+  }
+
+  hide() {
+    this.el?.remove();
+    this.el = null;
+    this.hunk = null;
+  }
+}
+
+function editorDiffExtension() {
+  const popover = new DiffPopover();
+  const highlighter = ViewPlugin.fromClass(class {
+    constructor(view) {
+      this.view = view;
+      this.timer = null;
+      // Scrolling moves the marks out from under a fixed popover.
+      this.onScroll = () => popover.hide();
+      view.scrollDOM.addEventListener('scroll', this.onScroll, { passive: true });
+      this.schedule(0);
+    }
+
+    update(update) {
+      const before = update.startState.field(diffField).base;
+      const after = update.state.field(diffField).base;
+      if (before !== after) this.schedule(0);
+      else if (update.docChanged && after) this.schedule(200);
+    }
+
+    schedule(delay) {
+      window.clearTimeout(this.timer);
+      this.timer = window.setTimeout(() => this.compute(), delay);
+    }
+
+    compute() {
+      this.timer = null;
+      const { base } = this.view.state.field(diffField);
+      if (!base) return;
+      const doc = this.view.state.doc;
+      const display = diffDisplay(doc, diffHunks(base.text, doc.toString()), base.mode);
+      this.view.dispatch({ effects: setDiffResult.of(display) });
+    }
+
+    destroy() {
+      window.clearTimeout(this.timer);
+      this.view.scrollDOM.removeEventListener('scroll', this.onScroll);
+      popover.hide();
+    }
+  });
+  const hover = (view, block, event) => {
+    const state = view.state.field(diffField);
+    const target = event.target.closest?.('.worktree-diff-mark');
+    if (!state.base || !target) { popover.hide(); return false; }
+    const hunk = hunkAtLine(state.hunks, view.state.doc.lineAt(block.from).number, view.state.doc.lines);
+    if (hunk) popover.show(hunk, state.base, view, event.currentTarget);
+    else popover.hide();
+    return false;
+  };
+  return [
+    diffField,
+    highlighter,
+    gutter({
+      class: 'worktree-diff-gutter',
+      markers: (view) => view.state.field(diffField).markers,
+      domEventHandlers: { mousemove: hover, mouseleave: () => { popover.hide(); return false; } },
+    }),
+  ];
+}
 
 const ICON_ID = 'worktree-switcher';
 const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
@@ -721,25 +1094,28 @@ class WorktreeStore extends Events {
     }
   }
 
+  // Linked branches compare with their merge-base with main. The main
+  // checkout, detached heads and unrelated histories use their own HEAD.
+  async diffTarget(row, { repo, main }) {
+    if (row.isMain || !row.branch) return 'HEAD';
+    const key = `${row.head}:${main.head}`;
+    if (row.head === main.head) this.baseShaCache.set(key, row.head);
+    if (!this.baseShaCache.has(key)) {
+      try {
+        this.baseShaCache.set(key, (await git(repo, ['merge-base', main.head || 'HEAD', row.head])).trim());
+      } catch (error) {
+        if (error.cause?.code !== 1) throw error;
+        this.baseShaCache.set(key, null);
+      }
+    }
+    return this.baseShaCache.get(key) || 'HEAD';
+  }
+
   async loadChanges(row, { repo, main }, settings, untrackedSeen) {
     if (row.bare) return row;
     try {
       const status = await git(row.path, ['status', '--porcelain', '-z']);
-      let diffTarget = 'HEAD';
-      if (!row.isMain && row.branch) {
-        const key = `${row.head}:${main.head}`;
-        if (row.head === main.head) this.baseShaCache.set(key, row.head);
-        if (!this.baseShaCache.has(key)) {
-          try {
-            this.baseShaCache.set(key, (await git(repo, ['merge-base', main.head || 'HEAD', row.head])).trim());
-          } catch (error) {
-            // Unrelated histories compare with the checkout's own HEAD.
-            if (error.cause?.code !== 1) throw error;
-            this.baseShaCache.set(key, null);
-          }
-        }
-        diffTarget = this.baseShaCache.get(key) || 'HEAD';
-      }
+      const diffTarget = await this.diffTarget(row, { repo, main });
       const diff = parseNameStatus(await git(row.path, ['diff', '--name-status', '-z', diffTarget]));
       const keep = file => settings.showHiddenFiles || !isHiddenPath(file);
       const changes = unionChanges(diff, parseUntracked(status)).filter(change => keep(change.path));
@@ -1155,6 +1531,14 @@ class WorktreeSettingTab extends PluginSettingTab {
     lineSetting('subtitle', 'Worktree subtitle',
       'Grey line under each worktree\'s title. Hover either line to see the folder path.', SUBTITLE_MODES);
     new Setting(this.containerEl)
+      .setName('Changes in the editor')
+      .setDesc('Mark lines added or changed since this worktree\'s branch split from main. In the main checkout, marks show changes since the last commit. Hover a mark to see the earlier text.')
+      .addDropdown((dropdown) => dropdown.addOptions(EDITOR_DIFF_MODES).setValue(this.plugin.settings.editorDiff).onChange(async (value) => {
+        this.plugin.settings.editorDiff = value;
+        await this.plugin.saveData(this.plugin.settings);
+        await this.plugin.refreshEditorDiffs();
+      }));
+    new Setting(this.containerEl)
       .setName('Show hidden files')
       .setDesc('Include dotfiles and hidden folders, including vault settings, in changed-file lists.')
       .addToggle((toggle) => toggle.setValue(this.plugin.settings.showHiddenFiles).onChange(async (value) => {
@@ -1195,7 +1579,8 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
     this.unloaded = false;
     addIcon(ICON_ID, ICON_SVG);
     this.settings = Object.assign({ repoPath: '', mainBranch: '', showHiddenFiles: false,
-      title: DEFAULT_TITLE, subtitle: DEFAULT_SUBTITLE }, await this.loadData());
+      title: DEFAULT_TITLE, subtitle: DEFAULT_SUBTITLE, editorDiff: DEFAULT_EDITOR_DIFF }, await this.loadData());
+    if (!Object.hasOwn(EDITOR_DIFF_MODES, this.settings.editorDiff)) this.settings.editorDiff = DEFAULT_EDITOR_DIFF;
     if (!Object.hasOwn(TITLE_MODES, this.settings.title)) this.settings.title = DEFAULT_TITLE;
     if (!Object.hasOwn(SUBTITLE_MODES, this.settings.subtitle)) this.settings.subtitle = DEFAULT_SUBTITLE;
     this.switching = false;
@@ -1215,6 +1600,16 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       this.registerEvent(this.app.workspace.on(event, () => this.rememberWorktreeTabs()));
     }
     this.rememberWorktreeTabs();
+
+    this.diffTexts = new Map(); // blob id -> text
+    this.registerEditorExtension(editorDiffExtension());
+    for (const event of ['file-open', 'layout-change']) {
+      this.registerEvent(this.app.workspace.on(event, () => this.scheduleEditorDiffs()));
+    }
+    this.registerEvent(this.app.vault.on('rename', () => this.scheduleEditorDiffs()));
+    // Heads move on commits and switches; both publish a new worktree list.
+    this.registerEvent(this.store.on('presence', () => this.scheduleEditorDiffs()));
+    this.registerEvent(this.store.on('change', () => this.scheduleEditorDiffs()));
 
     this.registerView(VIEW_TYPE, (leaf) => new WorktreeView(leaf, this));
     this.registerView(FILE_VIEW_TYPE, (leaf) => new WorktreeFileView(leaf, this));
@@ -1254,6 +1649,70 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
   onunload() {
     this.unloaded = true;
     this.store.stop();
+    if (this.editorDiffTimer) window.clearTimeout(this.editorDiffTimer);
+  }
+
+  scheduleEditorDiffs() {
+    if (this.unloaded || !this.diffTexts) return; // Not loaded yet.
+    window.clearTimeout(this.editorDiffTimer);
+    this.editorDiffTimer = window.setTimeout(() => {
+      this.refreshEditorDiffs().catch((error) => console.error('Worktree Switcher: editor highlights', error));
+    }, 50);
+  }
+
+  // Sends each open Markdown editor the text its note had at the diff base.
+  async refreshEditorDiffs() {
+    if (this.switching) return; // The switch schedules a refresh when it ends.
+    const generation = this.editorDiffGeneration = (this.editorDiffGeneration || 0) + 1;
+    const editors = [];
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      const view = leaf.view;
+      if (view.getViewType?.() === 'markdown' && view.file && view.editor?.cm) editors.push(view);
+    });
+    for (const view of editors) {
+      let base = null;
+      if (this.settings.editorDiff !== 'off') {
+        try {
+          base = await this.editorDiffBase(view.file.path);
+        } catch (error) {
+          console.error('Worktree Switcher: cannot read the base of', view.file.path, error);
+        }
+      }
+      if (generation !== this.editorDiffGeneration || this.unloaded) return;
+      const cm = view.editor?.cm;
+      const current = cm?.state.field(diffField, false);
+      if (current === undefined) continue;
+      if ((current.base?.key ?? null) !== (base?.key ?? null)) cm.dispatch({ effects: setDiffBase.of(base) });
+    }
+  }
+
+  async editorDiffBase(file) {
+    const state = this.store.state;
+    const row = state?.worktrees.find((r) => r.path === this.currentWorktreePath);
+    if (!row || row.bare) return null;
+    const target = await this.store.diffTarget(row, state);
+    const commit = target === 'HEAD' ? row.head : target;
+    invariant(/^[a-f0-9]{40,64}$/.test(commit || ''), 'The diff base is not a commit.');
+    const vault = this.app.vault.adapter.getBasePath();
+    const relative = path.relative(this.currentWorktreePath, path.join(vault, file)).split(path.sep).join('/');
+    invariant(relative && !relative.startsWith('../'), 'The note is outside the worktree.');
+    const label = target === 'HEAD' ? 'the last commit' : (state.main.branch || 'main');
+    let blob = null;
+    try {
+      blob = (await git(row.path, ['rev-parse', '--verify', '--quiet', `${commit}:${relative}`])).trim();
+    } catch (error) {
+      if (error.cause?.code !== 1) throw error; // Not in the base: every line is new.
+    }
+    let text = '';
+    if (blob) {
+      if (!this.diffTexts.has(blob)) {
+        if (this.diffTexts.size > 64) this.diffTexts.clear();
+        this.diffTexts.set(blob, await git(row.path, ['cat-file', 'blob', blob]));
+      }
+      text = this.diffTexts.get(blob);
+    }
+    const mode = this.settings.editorDiff;
+    return { key: `${blob || 'new'}:${label}:${mode}`, text, label, mode };
   }
 
   updateWorktreeStatus() {
@@ -1537,6 +1996,7 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       document.body.removeClass('worktree-is-switching');
       this.switching = false;
       this.rememberWorktreeTabs();
+      this.scheduleEditorDiffs();
       if (cleanupErrors.length) {
         const error = new Error('Some notes could not be backed up or closed safely after the switch failed. Their autosaves remain paused. Copy any unsaved text before restarting Obsidian.', { cause: cleanupErrors[0] });
         new Notice(error.message, 0);

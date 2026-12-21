@@ -1,0 +1,84 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { diffSequences, diffHunks, diffWords, lineHighlights } = require('./main.js');
+
+// Checks that regions turn `a` into `b` and that the elements between them match.
+function assertRegionsRebuild(a, b, regions) {
+  let ai = 0;
+  let bi = 0;
+  for (const [aFrom, aTo, bFrom, bTo] of regions) {
+    assert.ok(aFrom >= ai && bFrom >= bi && aFrom - ai === bFrom - bi, 'unchanged gaps must have equal length');
+    assert.deepEqual(a.slice(ai, aFrom), b.slice(bi, bFrom));
+    assert.ok(aTo > aFrom || bTo > bFrom, 'regions must not be empty');
+    ai = aTo;
+    bi = bTo;
+  }
+  assert.deepEqual(a.slice(ai), b.slice(bi));
+}
+
+function lcsLength(a, b) {
+  const rows = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      rows[i][j] = a[i] === b[j] ? rows[i + 1][j + 1] + 1 : Math.max(rows[i + 1][j], rows[i][j + 1]);
+    }
+  }
+  return rows[0][0];
+}
+
+test('sequence diffs rebuild the new sequence with the fewest edits', () => {
+  let seed = 7;
+  const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let run = 0; run < 2000; run++) {
+    const a = Array.from({ length: Math.floor(random() * 14) }, () => Math.floor(random() * 4));
+    const b = Array.from({ length: Math.floor(random() * 14) }, () => Math.floor(random() * 4));
+    const regions = diffSequences(a, b);
+    assertRegionsRebuild(a, b, regions);
+    const edits = regions.reduce((sum, [aFrom, aTo, bFrom, bTo]) => sum + (aTo - aFrom) + (bTo - bFrom), 0);
+    assert.equal(edits, a.length + b.length - 2 * lcsLength(a, b), `not minimal for ${a} -> ${b}`);
+  }
+});
+
+test('sequence diffs past the edit limit report one rewritten region', () => {
+  const a = Array.from({ length: 50 }, (_, i) => i);
+  const b = Array.from({ length: 50 }, (_, i) => i + 100);
+  assert.deepEqual(diffSequences(a, b, 10), [[0, 50, 0, 50]]);
+  assert.deepEqual(diffSequences([1, ...a, 2], [1, ...b, 2], 10), [[1, 51, 1, 51]]);
+});
+
+test('line hunks classify added, removed and edited lines by their new position', () => {
+  const base = 'title\n\nkeep one\nold line\nkeep two\ndrop me\nend\n';
+  const text = 'title\n\nkeep one\nnew line\nkeep two\nend\nadded\n';
+  assert.deepEqual(diffHunks(base, text), [
+    { kind: 'mod', from: 3, to: 4, oldFrom: 3, oldLines: ['old line'] },
+    { kind: 'del', from: 5, to: 5, oldFrom: 5, oldLines: ['drop me'] },
+    { kind: 'add', from: 6, to: 7, oldFrom: 7, oldLines: [] },
+  ]);
+  assert.deepEqual(diffHunks('same\r\ntext\r\n', 'same\ntext\n'), [], 'line endings do not count as changes');
+  // A note missing from the base compares with empty text: every line is new.
+  assert.deepEqual(diffHunks('', 'new note\n'), [{ kind: 'add', from: 0, to: 1, oldFrom: 0, oldLines: [] }]);
+});
+
+test('word diffs mark whole words and join changes split only by spaces', () => {
+  const before = 'Works with classifier-free guidance on future rewards.';
+  const after = 'Works with guidance on future rewards, without retraining.';
+  const { removed, added } = diffWords(before, after);
+  assert.deepEqual(removed.map(([a, b]) => before.slice(a, b)), ['classifier-free']);
+  assert.deepEqual(added.map(([a, b]) => after.slice(a, b)), [', without retraining']);
+  const joined = diffWords('a b c', 'a x y c');
+  assert.deepEqual(joined.added.map(([a, b]) => 'a x y c'.slice(a, b)), ['x y']);
+  assert.deepEqual(diffWords('same words', 'same  words'), { removed: [], added: [] });
+});
+
+test('mostly new lines are marked whole while lightly edited lines keep word marks', () => {
+  const lines = ['Works with guidance, without retraining.', 'Sampling cost grows.', ''];
+  const text = lines.join('\n');
+  const added = [[text.indexOf(', without'), text.indexOf('.')], [lines[0].length + 1, lines[0].length + 1 + lines[1].length]];
+  assert.deepEqual(lineHighlights(lines, added), [
+    { kind: 'edited', words: [[19, 39]] },
+    { kind: 'new', words: [] },
+    { kind: 'blank', words: [] },
+  ]);
+});
