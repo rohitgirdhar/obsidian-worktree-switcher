@@ -140,7 +140,10 @@ configured repository, including worktrees outside the open vault. It enumerates
 vault paths to refresh Obsidian's file tree. If the active worktree is deleted,
 it can write open text buffers to `.obsidian/worktree-recovery/` in the original
 vault. Previews stay inside the selected worktree. Folder icons ask the operating
-system to reveal that worktree. The plugin has no telemetry or network requests.
+system to reveal that worktree. The plugin has no telemetry or network requests
+of its own. In a partial clone, Git may download objects the change list needs,
+as any `git diff` would. Editor marks never download; a note whose base isn't
+downloaded shows no marks.
 Markdown rendering uses Obsidian's normal renderer and plugin behavior.
 
 Previews reject paths and symlinks that resolve outside the selected worktree.

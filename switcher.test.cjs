@@ -1655,7 +1655,8 @@ test('editor highlights read the merge-base note once, through a symlinked vault
   function execFile() {}
   execFile[promisify.custom] = (command, args, options) => {
     calls.push(args[1]);
-    assert.equal(options.env.GIT_NO_LAZY_FETCH, '1');
+    // Only the editor's base lookups stay offline; the change list may fetch as before.
+    assert.equal(options.env?.GIT_NO_LAZY_FETCH, ['ls-tree', 'cat-file'].includes(args[1]) ? '1' : undefined);
     return realExec(command, args, options);
   };
   const Plugin = pluginModule({ child_process: { execFile } });
@@ -1675,7 +1676,7 @@ test('editor highlights read the merge-base note once, through a symlinked vault
   assert.equal(base.text, 'base text\n', 'merge-base text without the byte order mark');
   assert.equal(base.label, 'main');
   assert.equal(base.mode, 'gutter');
-  assert.deepEqual(calls, ['merge-base', 'rev-parse', 'cat-file']);
+  assert.deepEqual(calls, ['merge-base', 'ls-tree', 'cat-file']);
   const missing = await plugin.editorDiffBase('new.md');
   assert.equal(missing.text, '', 'a note absent from the base compares with empty text');
   calls.length = 0;

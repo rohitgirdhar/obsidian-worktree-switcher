@@ -43,16 +43,19 @@ const execFileP = promisify(execFile);
 
 // ---------------- pure core (tested via `node --test`) ----------------
 
-async function git(cwd, args) {
-  const readOnly = new Set(['status', 'diff', 'log', 'rev-parse', 'merge-base', 'cat-file']);
+// `offline` stops partial clones from downloading missing objects: Git 2.45
+// and later honor GIT_NO_LAZY_FETCH, and an empty protocol list blocks the
+// transport on older versions. The lookup then fails instead. Paths in
+// offline lookups are literal, so note names with wildcards match themselves.
+async function git(cwd, args, { offline = false } = {}) {
+  const readOnly = new Set(['status', 'diff', 'log', 'rev-parse', 'merge-base', 'ls-tree', 'cat-file']);
   invariant(Array.isArray(args) && args.length > 0 &&
     (readOnly.has(args[0]) || (args[0] === 'worktree' && args[1] === 'list')),
     'Worktree Switcher only runs read-only Git queries.');
   try {
     // Avoid index locks and external diff tools during background queries.
     const safeArgs = args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', '--no-color', ...args.slice(1)] : args;
-    // Partial clones would otherwise fetch missing objects from the remote.
-    const env = { ...require('process').env, GIT_NO_LAZY_FETCH: '1' };
+    const env = offline ? { ...require('process').env, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', GIT_LITERAL_PATHSPECS: '1' } : undefined;
     const { stdout } = await execFileP('git', ['--no-optional-locks', ...safeArgs], { cwd, env, maxBuffer: 10 * 1024 * 1024 });
     return stdout;
   } catch (err) {
@@ -702,7 +705,7 @@ function diffDisplay(doc, hunks, mode) {
     let perLine = lines.map((text) => ({ kind: text.trim() ? 'new' : 'blank', words: [] }));
     if (hunk.kind === 'mod' && budget > 0) {
       const words = diffWords(hunk.oldLines.join('\n'), lines.join('\n'), Math.min(budget, WORD_DIFF_HUNK_LIMIT));
-      budget -= words.cost;
+      budget -= Math.min(words.cost, WORD_DIFF_HUNK_LIMIT); // The cap bounds the search.
       hunk.removedWords = words.removed;
       perLine = lineHighlights(lines, words.added);
     }
@@ -827,8 +830,9 @@ function editorDiffExtension() {
     update(update) {
       const before = update.startState.field(diffField).base;
       const after = update.state.field(diffField).base;
-      // A popover would describe text or a base that is gone.
-      if (before !== after || update.docChanged) popover.hide(this.view);
+      // A popover would describe text, a base or hunks that are gone.
+      if (before !== after || update.docChanged ||
+          update.startState.field(diffField).hunks !== update.state.field(diffField).hunks) popover.hide(this.view);
       if (before !== after) this.schedule(0);
       else if (update.docChanged && after) this.schedule(200);
     }
@@ -856,7 +860,8 @@ function editorDiffExtension() {
   const hover = (view, block, event) => {
     const state = view.state.field(diffField);
     const target = event.target.closest?.('.worktree-diff-mark');
-    if (!state.base || !target) { popover.hide(view); return false; }
+    // Hunks are stale while a diff waits for typing to pause.
+    if (!state.base || !target || view.plugin(highlighter)?.timer) { popover.hide(view); return false; }
     const doc = view.state.doc;
     const hunks = hunksAtLines(state.hunks, doc.lineAt(block.from).number, doc.lineAt(block.to).number, doc.lines);
     if (hunks.length) popover.show(view, hunks, state.base, block, event.currentTarget);
@@ -871,6 +876,9 @@ function editorDiffExtension() {
     gutter({
       class: 'worktree-diff-gutter',
       markers: (view) => view.state.field(diffField).markers,
+      // Block widget marks come from the hunks, which can change while the
+      // line markers stay the same.
+      lineMarkerChange: (update) => update.startState.field(diffField).hunks !== update.state.field(diffField).hunks,
       widgetMarker: (view, widget, block) => widgetMarker(view, block),
       domEventHandlers: { mousemove: hover, mouseleave: (view) => { popover.hide(view); return false; } },
     }),
@@ -1726,8 +1734,9 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
     });
     for (const view of editors) {
       // The view can show another note, or another worktree, once Git answers.
-      const file = view.file.path;
-      const cm = view.editor.cm;
+      const file = view.file?.path;
+      const cm = view.editor?.cm;
+      if (!file || !cm) continue; // Closed while an earlier note was read.
       let base = null;
       if (this.settings.editorDiff !== 'off') {
         try {
@@ -1756,17 +1765,15 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
     const relative = path.relative(this.currentWorktreePath, path.join(vault, file)).split(path.sep).join('/');
     invariant(relative && !relative.startsWith('../'), 'The note is outside the worktree.');
     const label = target === 'HEAD' ? 'the last commit' : (state.main.branch || 'main');
-    // A commit's tree never changes, so each lookup runs once.
+    // A commit's tree never changes, so each lookup runs once. An empty
+    // listing means the note is not in the base and every line is new; a tree
+    // a partial clone lacks fails the lookup, which is not cached.
     const spec = `${commit}:${relative}`;
     if (!this.diffBlobIds.has(spec)) {
-      let blob = null;
-      try {
-        blob = (await git(row.path, ['rev-parse', '--verify', '--quiet', spec])).trim();
-      } catch (error) {
-        if (error.cause?.code !== 1) throw error; // Not in the base: every line is new.
-      }
+      const entry = await git(row.path, ['ls-tree', '-z', commit, '--', relative], { offline: true });
+      const match = /^\d+ blob ([a-f0-9]+)\t/.exec(entry);
       if (this.diffBlobIds.size > 512) this.diffBlobIds.clear();
-      this.diffBlobIds.set(spec, blob);
+      this.diffBlobIds.set(spec, match ? match[1] : null);
     }
     const blob = this.diffBlobIds.get(spec);
     let text = '';
@@ -1774,7 +1781,8 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       if (!this.diffTexts.has(blob)) {
         if (this.diffTexts.size > 64) this.diffTexts.clear();
         // Obsidian drops a byte order mark when it reads a note; Git keeps it.
-        this.diffTexts.set(blob, (await git(row.path, ['cat-file', 'blob', blob])).replace(/^\uFEFF/, ''));
+        const text = await git(row.path, ['cat-file', 'blob', blob], { offline: true });
+        this.diffTexts.set(blob, text.replace(/^\uFEFF/, ''));
       }
       text = this.diffTexts.get(blob);
     }
