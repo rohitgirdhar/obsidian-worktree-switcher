@@ -242,6 +242,43 @@
   border-radius: 2px;
 }
 
+/* Reading view draws the same marks in a layer behind each rendered section,
+   so tints leave figures alone. */
+.worktree-has-marks { position: relative; isolation: isolate; }
+.worktree-reading-marks {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+/* A code block's background would hide the tint. */
+.el-pre > .worktree-reading-marks { z-index: 1; }
+.worktree-reading-mark {
+  position: absolute;
+  left: 0;
+  width: 100%;
+}
+/* Obsidian clips tables to scroll them, so make room for the marks inside. */
+.el-table.worktree-has-marks {
+  margin-left: -30px;
+  padding-left: 30px;
+}
+.el-table > .worktree-reading-marks { left: 30px; }
+.worktree-reading-mark.is-hidden { display: none; }
+.worktree-reading-mark .worktree-diff-mark {
+  position: absolute;
+  left: -30px; /* Outside the heading and list fold arrows, as in the editor. */
+  width: 9px;
+  pointer-events: auto;
+}
+.worktree-reading-tint {
+  position: absolute;
+  inset: 0 0 0 -6px;
+}
+.worktree-reading-mark.is-boxed .worktree-reading-tint { left: 0; }
+.worktree-reading-tint.is-add { background-color: rgba(var(--color-green-rgb), 0.1); }
+.worktree-reading-tint.is-mod { background-color: rgba(var(--color-blue-rgb), 0.05); }
+
 .worktree-diff-popover {
   position: fixed;
   z-index: var(--layer-tooltip);

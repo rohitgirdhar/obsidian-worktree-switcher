@@ -235,7 +235,7 @@ test('deleted source editor buffers are preserved at the surviving settings root
 function pluginModule(overrides = {}) {
   const vm = require('node:vm');
   const shim = Object.fromEntries(['Plugin', 'ItemView', 'PluginSettingTab', 'Setting',
-    'SuggestModal', 'MarkdownRenderer'].map(name => [name, class {}]));
+    'SuggestModal', 'MarkdownRenderer', 'MarkdownRenderChild'].map(name => [name, class {}]));
   shim.Events = class { trigger() {} on() {} };
   shim.Notice = class { hide() {} };
   shim.addIcon = () => {};
@@ -256,6 +256,8 @@ function pluginModule(overrides = {}) {
       require: name => name === 'obsidian' ? shim : name.startsWith('@codemirror/') ? codemirror : overrides[name] || require(name), module, console,
       document: { body: { addClass() {}, removeClass() {} } },
       window: overrides.window,
+      ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
     });
   return module.exports;
 }
@@ -757,7 +759,7 @@ test('startup, the picker and closed-panel polls skip file scans and still detec
   f.vault.on = () => {};
   Object.assign(plugin, { app: { vault: f.vault, metadataCache: f.cache,
     workspace: { on() {}, iterateAllLeaves() {} } },
-    async loadData() { return {}; }, registerDomEvent() {}, registerView() {}, registerEvent() {}, registerEditorExtension() {},
+    async loadData() { return {}; }, registerDomEvent() {}, registerView() {}, registerEvent() {}, registerEditorExtension() {}, registerMarkdownPostProcessor() {},
     addSettingTab() {}, addRibbonIcon() {}, addCommand() {}, registerInterval() {},
     addStatusBarItem() { return { addClass() {}, setAttribute() {}, setText() {} }; } });
   await plugin.onload();
