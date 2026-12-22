@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.11, 2026-12-22
 
 Reading view now shows the change marks that Live Preview and Source mode
 have. Bars and tints mark new and edited paragraphs, headings, list items,
