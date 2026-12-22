@@ -120,9 +120,11 @@ test('removed text marks the rendered block after it, or the last one', () => {
 test('changes that render nothing are left out, and bad block lines are rejected', () => {
   // Line 2 is a comment, which has no rendered block.
   assert.deepEqual(marksFor('a\n\nb\n', 'a\n\n%% note %%\n\nb\n', [[0, 1], [4, 5]]), ['', '']);
-  // Neither does an edited comment or a table's alignment row.
-  assert.deepEqual(marksFor('a\n\n%% old %%\n\nb\n', 'a\n\n%% new %%\n\nb\n', [[0, 1], [4, 5]]), ['', '']);
-  assert.deepEqual(marksFor('|a|\n|-|\n|1|\n', '|a|\n|:-|\n|1|\n', [[0, 1], [2, 3]]), ['', '']);
+  // Neither does a table's alignment row, but a row removed with it still shows.
+  const rows = [[0, 1], [2, 3]];
+  assert.deepEqual(marksFor('|a|\n|-|\n|1|\n', '|a|\n|:-|\n|1|\n', rows), ['', '']);
+  assert.deepEqual(marksFor('|a|\n|-|\n|gone|\n|1|\n', '|a|\n|:-|\n|1|\n', rows), ['', 'above 1']);
+  assert.deepEqual(marksFor('a\n\n---\n\nb\n', 'a\n\nb\n', rows), ['', 'above 1'], 'a removed rule is not an alignment row');
   assert.throws(() => marksFor('a\n', 'a\nb\n', [[0, 2], [1, 2]]), /ordered, separate/);
   assert.throws(() => marksFor('a\n', 'a\n', [[0, 2]]), /inside the note/);
 });

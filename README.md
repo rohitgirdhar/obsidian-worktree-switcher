@@ -101,8 +101,8 @@ the main checkout, marks compare with the last commit.
 Reading view shows the same marks beside each paragraph, heading, list item,
 table row, callout and code block. It doesn't highlight single words, so hover
 an edited block to see the earlier text. Edited properties and footnotes, and
-notes embedded in other notes, get no marks. A list item with more text below its
-nested list shares one mark with that list.
+notes embedded in other notes, get no marks. A list item with more content below
+its nested list shares one mark with that list.
 
 A note renamed on the branch shows as new, because marks compare the same path
 in main. Set **Changes in notes** in plugin settings to show marks without

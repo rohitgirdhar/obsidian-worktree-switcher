@@ -627,6 +627,8 @@ function highlightHunks(hunks, newLines) {
   });
 }
 
+const ALIGNMENT_ROW = /^(?=.*\|)[\s|:-]+$/;
+
 // Marks for rendered blocks, each covering lines from..to (0-based,
 // half-open), in document order without overlaps. Returns one entry per block:
 //   { bar: 'add' | 'mod' | null, above, below, hunks }
@@ -651,10 +653,10 @@ function blockMarks(blocks, hunks, highlights, newLines) {
       marks[i].hunks.push(hunk);
       shown = true;
     });
-    // Mark removed text at the block after it. New or edited text that renders
-    // nothing, such as a comment or a table's alignment row, has no block.
-    const written = newLines.slice(hunk.from, hunk.to).some((line) => line.trim());
-    if (shown || hunk.kind === 'add' || written || !blocks.length) continue;
+    // Mark removed text at the block after it. Blank lines and a table's
+    // alignment row render nothing, so changing only those removes no text.
+    const removed = hunk.oldLines.some((line) => line.trim() && !ALIGNMENT_ROW.test(line));
+    if (shown || !removed || !blocks.length) continue;
     const next = blocks.findIndex((block) => block.to > hunk.from);
     const mark = marks[next === -1 ? blocks.length - 1 : next];
     if (next === -1) mark.below = true;
@@ -948,13 +950,13 @@ function sectionContent(sectionEl) {
   return [...sectionEl.children].find((child) => !child.matches('.worktree-reading-marks'));
 }
 
-// Whether a list item has text of its own after a nested list. Obsidian reports
-// only where items start, so that text can't be told from the nested items'.
+// Whether a list item has content of its own after a nested list. Obsidian only
+// reports where items start, so its lines can't be told from the nested items'.
 function continuesAfterList(li) {
   const nodes = [...li.childNodes];
   const isList = (node) => node.nodeType === 1 && node.matches('ul, ol');
   const first = nodes.findIndex(isList);
-  return first !== -1 && nodes.slice(first).some((node) => !isList(node) && node.textContent.trim());
+  return first !== -1 && nodes.slice(first).some((node) => (node.nodeType === 1 ? !isList(node) : node.textContent.trim()));
 }
 
 // The blocks of a rendered section that carry their own mark: each item of a
@@ -977,7 +979,7 @@ function sectionBlocks(sectionEl, { lineStart, lineEnd }, lineCount) {
     items.forEach((el, i) => {
       const last = blocks[blocks.length - 1];
       const to = starts[i + 1] ?? lineEnd + 1;
-      // An item with text after its nested list shares one mark with that list.
+      // An item with content after its nested list shares one mark with that list.
       if (last && !last.until && last.el.contains(el)) last.to = to;
       else blocks.push({ from: starts[i], to, el,
         until: continuesAfterList(el) ? null : [...el.children].find((child) => child.matches('ul, ol')) || null });
@@ -1178,7 +1180,10 @@ class ReadingMarks {
       if (info) found.push({ section, info });
       else section.clear();
     }
-    if (!found.length) return;
+    if (!found.length) {
+      entry.diff = null;
+      return;
+    }
     const { base } = entry;
     const { text } = found[0].info;
     if (entry.diff?.text !== text || entry.diff.base !== base) {
