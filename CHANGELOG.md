@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Reading view now shows the change marks that Live Preview and Source mode
+have. Bars and tints mark new and edited paragraphs, headings, list items,
+table rows, callouts and code blocks, and red notches mark removed text. Hover
+a mark to see main's text. The Changes in the editor setting is now called
+Changes in notes and covers both views.
+
 ## 0.0.10, 2026-12-21
 
 Open notes in a linked worktree now mark what the branch changed since it

@@ -85,7 +85,7 @@ The plugin only runs read-only Git queries. It does not create worktrees, commit
 push, merge, delete worktrees, or create pull requests. For unrelated histories,
 the change list compares the worktree against its own HEAD.
 
-## Changes in the editor
+## Changes in notes
 
 ![Animated demo: switch to a worktree, hover change marks, type, and switch back to main](assets/editor-highlights.gif)
 
@@ -96,10 +96,16 @@ words in edited lines are highlighted. Hover a mark to see the text main had,
 with removed words struck through. The marks follow your edits as you type. In
 the main checkout, marks compare with the last commit.
 
-Marks appear in Live Preview and Source mode, not Reading view. A note renamed
-on the branch shows as new, because marks compare the same path in main. Set
-**Changes in the editor** in plugin settings to show gutter marks only or turn
-them off.
+![Reading view marks new and edited paragraphs, list items and table rows](assets/reading-view-marks.gif)
+
+Reading view shows the same marks beside each paragraph, heading, list item,
+table row, callout and code block. It doesn't highlight single words, so hover
+an edited block to see the earlier text. Changed properties, footnotes and
+notes embedded in other notes get no marks.
+
+A note renamed on the branch shows as new, because marks compare the same path
+in main. Set **Changes in notes** in plugin settings to show marks without
+tints or turn them off.
 
 ## Deleted worktrees and compatibility
 

@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { diffSequences, diffHunks, diffWords, lineHighlights } = require('./main.js');
+const { diffSequences, diffHunks, diffWords, lineHighlights, highlightHunks, blockMarks, splitLines } = require('./main.js');
 
 // Checks that regions turn `a` into `b` and that the elements between them match.
 function assertRegionsRebuild(a, b, regions) {
@@ -90,4 +90,36 @@ test('mostly new lines are marked whole while lightly edited lines keep word mar
     { kind: 'new', words: [] },
     { kind: 'blank', words: [] },
   ]);
+});
+
+// Marks as short strings: bar, notches and how many changes a hover shows.
+function marksFor(before, after, blocks) {
+  const lines = splitLines(after);
+  const hunks = diffHunks(before, after);
+  return blockMarks(blocks.map(([from, to]) => ({ from, to })), hunks, highlightHunks(hunks, lines), lines)
+    .map(({ bar, above, below, hunks: shown }) =>
+      [bar, above && 'above', below && 'below', shown.length || null].filter(Boolean).join(' '));
+}
+
+test('rendered blocks are new when all their text is, and edited when only part is', () => {
+  const before = 'Intro stays.\n\n- one item here\n- two items here\n';
+  const after = 'Intro stays.\n\n- one item here\n- two items there\n- three\n\nNew paragraph\nof two lines\n';
+  assert.deepEqual(marksFor(before, after, [[0, 1], [2, 3], [3, 4], [4, 5], [6, 8]]), ['', '', 'mod 1', 'add 1', 'add 1']);
+  // A line added inside a paragraph edits the paragraph.
+  assert.deepEqual(marksFor('a b c\nd e f\n', 'a b c\nnew line\nd e f\n', [[0, 3]]), ['mod 1']);
+});
+
+test('removed text marks the rendered block after it, or the last one', () => {
+  const before = 'One.\n\nGone.\n\nTwo.\n\nTail.\n';
+  assert.deepEqual(marksFor(before, 'One.\n\nTwo.\n', [[0, 1], [2, 3]]), ['', 'above below 2']);
+  // Lines removed from inside a paragraph edit it.
+  assert.deepEqual(marksFor('a\nb\nc\n\nd\n', 'a\nc\n\nd\n', [[0, 2], [3, 4]]), ['mod 1', '']);
+  assert.deepEqual(marksFor('a\n', '', []), [], 'an emptied note renders nothing to mark');
+});
+
+test('changes that render nothing are left out, and bad block lines are rejected', () => {
+  // Line 2 is a comment, which has no rendered block.
+  assert.deepEqual(marksFor('a\n\nb\n', 'a\n\n%% note %%\n\nb\n', [[0, 1], [4, 5]]), ['', '']);
+  assert.throws(() => marksFor('a\n', 'a\nb\n', [[0, 2], [1, 2]]), /ordered, separate/);
+  assert.throws(() => marksFor('a\n', 'a\n', [[0, 2]]), /inside the note/);
 });

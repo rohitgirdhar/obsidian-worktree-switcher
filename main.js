@@ -606,9 +606,73 @@ function lineHighlights(lines, added) {
   });
 }
 
+// Word diffs share one budget per refresh so heavy rewrites cannot stall
+// typing; blocks past it are marked as rewritten whole.
+const WORD_DIFF_BUDGET = 4000;
+const WORD_DIFF_HUNK_LIMIT = 400;
+
+// Line highlights for each hunk, one entry per new line, and none for
+// removals. Records the removed words of an edited hunk on the hunk.
+function highlightHunks(hunks, newLines) {
+  let budget = WORD_DIFF_BUDGET;
+  return hunks.map((hunk) => {
+    const lines = newLines.slice(hunk.from, hunk.to);
+    if (hunk.kind === 'mod' && budget > 0) {
+      const words = diffWords(hunk.oldLines.join('\n'), lines.join('\n'), Math.min(budget, WORD_DIFF_HUNK_LIMIT));
+      budget -= Math.min(words.cost, WORD_DIFF_HUNK_LIMIT); // The cap bounds the search.
+      hunk.removedWords = words.removed;
+      return lineHighlights(lines, words.added);
+    }
+    return lines.map((text) => ({ kind: text.trim() ? 'new' : 'blank', words: [] }));
+  });
+}
+
+// Marks for rendered blocks, each covering lines from..to (0-based,
+// half-open), in document order without overlaps. Returns one entry per block:
+//   { bar: 'add' | 'mod' | null, above, below, hunks }
+// `above` and `below` flag text removed beside the block. A block is 'add'
+// when all of its text is new, and 'mod' when only part of it is.
+function blockMarks(blocks, hunks, highlights, newLines) {
+  invariant(hunks.length === highlights.length, 'Each hunk needs its line highlights.');
+  invariant(blocks.every((b, i) => b.from < b.to && b.to <= newLines.length && (!i || blocks[i - 1].to <= b.from)),
+    'Rendered blocks must be ordered, separate and inside the note.');
+  const marks = blocks.map(() => ({ bar: null, above: false, below: false, hunks: [] }));
+  const kinds = new Map(); // changed line with text -> 'new' | 'edited'
+  hunks.forEach((hunk, i) => highlights[i].forEach(({ kind }, k) => { if (kind !== 'blank') kinds.set(hunk.from + k, kind); }));
+  const changedLines = (from, to) => {
+    const found = [];
+    for (let n = from; n < to; n++) if (kinds.has(n)) found.push(kinds.get(n));
+    return found;
+  };
+  for (const hunk of hunks) {
+    let shown = false;
+    blocks.forEach((block, i) => {
+      if (!changedLines(Math.max(block.from, hunk.from), Math.min(block.to, hunk.to)).length) return;
+      marks[i].hunks.push(hunk);
+      shown = true;
+    });
+    // Mark removed text at the block after it. New text that renders nothing,
+    // such as a comment, has no block to mark.
+    if (shown || hunk.kind === 'add' || !blocks.length) continue;
+    const next = blocks.findIndex((block) => block.to > hunk.from);
+    const mark = marks[next === -1 ? blocks.length - 1 : next];
+    if (next === -1) mark.below = true;
+    else if (blocks[next].from >= hunk.from) mark.above = true;
+    else mark.bar = 'mod'; // Lines removed from inside the block.
+    mark.hunks.push(hunk);
+  }
+  blocks.forEach((block, i) => {
+    const changed = changedLines(block.from, block.to);
+    if (!changed.length || marks[i].bar) return;
+    const written = newLines.slice(block.from, block.to).filter((line) => line.trim()).length;
+    marks[i].bar = changed.length === written && changed.every((kind) => kind === 'new') ? 'add' : 'mod';
+  });
+  return marks;
+}
+
 if (!obsidian) {
   module.exports = {
-    diffSequences, diffWords, diffHunks, lineHighlights, splitLines,
+    diffSequences, diffWords, diffHunks, lineHighlights, highlightHunks, blockMarks, splitLines,
     git, parseNameStatus, parseStatusZ, unionChanges, readWorktreeFile,
     resolveWorktreeVault, isHiddenPath, preserveDeletedWorktreeBuffers,
     scanWorktreeVault, rebaseWorktreeVault, worktreeLine, worktreeTitle, parseNumstat, largestChange,
@@ -618,13 +682,13 @@ if (!obsidian) {
 
 // ---------------- Obsidian layer ----------------
 
-const { Plugin, ItemView, PluginSettingTab, Setting, SuggestModal, Events, MarkdownRenderer, Notice, setIcon, addIcon } = obsidian;
+const { Plugin, ItemView, PluginSettingTab, Setting, SuggestModal, Events, MarkdownRenderer, MarkdownRenderChild, Notice, setIcon, addIcon } = obsidian;
 const { StateField, StateEffect, RangeSet } = require('@codemirror/state');
 const { EditorView, Decoration, ViewPlugin, GutterMarker, gutter } = require('@codemirror/view');
 
 const EDITOR_DIFF_MODES = {
-  highlight: 'Gutter and text highlights',
-  gutter: 'Gutter marks only',
+  highlight: 'Marks and text highlights',
+  gutter: 'Marks only',
   off: 'Off',
 };
 const DEFAULT_EDITOR_DIFF = 'highlight';
@@ -665,19 +729,20 @@ class DiffMarker extends GutterMarker {
 
   eq(other) { return other.key === this.key; }
 
-  toDOM() {
-    const { bar, start, end, above, below } = this.spec;
-    const el = document.createElement('div');
-    el.className = 'worktree-diff-mark';
-    if (bar) {
-      const barEl = el.createDiv({ cls: `worktree-diff-bar is-${bar}` });
-      barEl.toggleClass('is-start', start);
-      barEl.toggleClass('is-end', end);
-    }
-    if (above) el.createDiv({ cls: 'worktree-diff-notch is-above' });
-    if (below) el.createDiv({ cls: 'worktree-diff-notch is-below' });
-    return el;
+  toDOM() { return diffMarkEl(this.spec); }
+}
+
+function diffMarkEl({ bar, start, end, above, below }) {
+  const el = document.createElement('div');
+  el.className = 'worktree-diff-mark';
+  if (bar) {
+    const barEl = el.createDiv({ cls: `worktree-diff-bar is-${bar}` });
+    barEl.toggleClass('is-start', start);
+    barEl.toggleClass('is-end', end);
   }
+  if (above) el.createDiv({ cls: 'worktree-diff-notch is-above' });
+  if (below) el.createDiv({ cls: 'worktree-diff-notch is-below' });
+  return el;
 }
 
 const lineDecorations = {
@@ -685,34 +750,21 @@ const lineDecorations = {
   edited: Decoration.line({ class: 'worktree-line-mod' }),
 };
 const wordDecoration = Decoration.mark({ class: 'worktree-word-add' });
-// Word diffs share one budget per refresh so heavy rewrites cannot stall
-// typing; blocks past it are marked as rewritten whole.
-const WORD_DIFF_BUDGET = 4000;
-const WORD_DIFF_HUNK_LIMIT = 400;
 
 // Builds decorations and gutter markers for hunks against the current doc.
 function diffDisplay(doc, hunks, mode) {
   const decorations = [];
   const marks = new Map(); // line number -> marker spec
   const mark = (lineNo, update) => marks.set(lineNo, { ...marks.get(lineNo), ...update });
-  let budget = WORD_DIFF_BUDGET;
-  for (const hunk of hunks) {
+  const highlights = highlightHunks(hunks, doc.toString().split('\n'));
+  hunks.forEach((hunk, h) => {
     if (hunk.kind === 'del') {
       // Mark the boundary where the removed lines used to be.
       if (hunk.from < doc.lines) mark(hunk.from + 1, { above: true });
       else mark(doc.lines, { below: true });
-      continue;
+      return;
     }
-    const lines = [];
-    for (let n = hunk.from + 1; n <= hunk.to; n++) lines.push(doc.line(n).text);
-    let perLine = lines.map((text) => ({ kind: text.trim() ? 'new' : 'blank', words: [] }));
-    if (hunk.kind === 'mod' && budget > 0) {
-      const words = diffWords(hunk.oldLines.join('\n'), lines.join('\n'), Math.min(budget, WORD_DIFF_HUNK_LIMIT));
-      budget -= Math.min(words.cost, WORD_DIFF_HUNK_LIMIT); // The cap bounds the search.
-      hunk.removedWords = words.removed;
-      perLine = lineHighlights(lines, words.added);
-    }
-    perLine.forEach(({ kind, words }, i) => {
+    highlights[h].forEach(({ kind, words }, i, perLine) => {
       const n = hunk.from + 1 + i;
       const from = doc.line(n).from;
       if (mode === 'highlight' && kind !== 'blank') {
@@ -723,7 +775,7 @@ function diffDisplay(doc, hunks, mode) {
       const bar = kind === 'edited' || (kind === 'blank' && hunk.kind === 'mod') ? 'mod' : 'add';
       mark(n, { bar, start: i === 0, end: i === perLine.length - 1 });
     });
-  }
+  });
   const markers = [...marks.entries()].sort((a, b) => a[0] - b[0])
     .map(([n, spec]) => new DiffMarker(spec).range(doc.line(n).from));
   return { hunks, decorations: Decoration.set(decorations, true), markers: RangeSet.of(markers) };
@@ -759,17 +811,18 @@ function widgetMarker(view, block) {
 
 const POPOVER_LINES = 12;
 
+// `owner` is the editor or rendered section the popover describes.
 class DiffPopover {
-  constructor() { this.el = null; this.key = null; this.view = null; }
+  constructor() { this.el = null; this.key = null; this.owner = null; }
 
-  show(view, hunks, base, block, gutterEl) {
-    const key = hunks.map((h) => `${h.kind}:${h.from}:${h.to}`).join() + `@${block.from}`;
-    if (this.el && this.view === view && this.key === key) return;
+  // `top` and `bottom` bound the marked text and `left` is the popover's edge,
+  // all in the window of `doc`. Pop-out windows have their own document.
+  show(owner, hunks, base, { top, bottom, left, doc }) {
+    const key = hunks.map((h) => `${h.kind}:${h.from}:${h.to}`).join() + `@${Math.round(top)}`;
+    if (this.el && this.owner === owner && this.key === key) return;
     this.hide();
-    this.view = view;
+    this.owner = owner;
     this.key = key;
-    // Pop-out windows have their own document.
-    const doc = view.dom.ownerDocument;
     const el = this.el = doc.body.createDiv({ cls: 'worktree-diff-popover' });
     for (const hunk of hunks) {
       const section = el.createDiv({ cls: 'worktree-diff-popover-section' });
@@ -782,13 +835,11 @@ class DiffPopover {
     }
     // Sit above a change so its new text stays readable, or below it when it
     // starts near the top of the window. Removed text opens below its notch.
-    const top = block.top + view.documentTop;
-    const bottom = block.bottom + view.documentTop;
     const height = el.offsetHeight;
     const above = top - height - 6;
     const winHeight = doc.defaultView.innerHeight;
     const y = hunks.some((h) => h.kind !== 'del') && above >= 8 ? above : Math.min(bottom + 6, winHeight - height - 8);
-    el.style.left = `${Math.round(gutterEl.getBoundingClientRect().right + 12)}px`;
+    el.style.left = `${Math.round(left)}px`;
     el.style.top = `${Math.max(8, Math.round(y))}px`;
   }
 
@@ -809,12 +860,12 @@ class DiffPopover {
     if (more > 0) section.createDiv({ cls: 'worktree-diff-popover-more', text: `… ${more} more ${more === 1 ? 'line' : 'lines'}` });
   }
 
-  hide(view) {
-    if (view && view !== this.view) return;
+  hide(owner) {
+    if (owner && owner !== this.owner) return;
     this.el?.remove();
     this.el = null;
     this.key = null;
-    this.view = null;
+    this.owner = null;
   }
 }
 
@@ -867,8 +918,10 @@ function editorDiffExtension() {
     if (!state.base || !target || view.plugin(highlighter)?.timer) { popover.hide(view); return false; }
     const doc = view.state.doc;
     const hunks = hunksAtLines(state.hunks, doc.lineAt(block.from).number, doc.lineAt(block.to).number, doc.lines);
-    if (hunks.length) popover.show(view, hunks, state.base, block, event.currentTarget);
-    else popover.hide(view);
+    if (hunks.length) {
+      popover.show(view, hunks, state.base, { top: block.top + view.documentTop, bottom: block.bottom + view.documentTop,
+        left: event.currentTarget.getBoundingClientRect().right + 12, doc: view.dom.ownerDocument });
+    } else popover.hide(view);
     return false;
   };
   return [
@@ -886,6 +939,246 @@ function editorDiffExtension() {
       domEventHandlers: { mousemove: hover, mouseleave: (view) => { popover.hide(view); return false; } },
     }),
   ];
+}
+
+// ---------------- Reading view change marks ----------------
+
+function sectionContent(sectionEl) {
+  return [...sectionEl.children].find((child) => !child.matches('.worktree-reading-marks'));
+}
+
+// The blocks of a rendered section that carry their own mark: each item of a
+// list, each row of a table, or the section as a whole. `el` is what the mark
+// sits beside, up to `until` when a nested list follows an item's own text.
+function sectionBlocks(sectionEl, { lineStart, lineEnd }, lineCount) {
+  const content = sectionContent(sectionEl);
+  // Obsidian adds the list of footnotes and an empty last section after the
+  // text. The footnotes' own lines are separate sections that render nothing.
+  if (lineStart >= lineCount || content?.matches('section.footnotes')) return [];
+  const whole = [{ from: lineStart, to: Math.min(lineEnd + 1, lineCount), el: sectionEl, until: null }];
+  if (content?.matches('ul, ol')) {
+    // Obsidian numbers each item's first line from the start of its section.
+    const items = [...content.querySelectorAll('li[data-line]')].filter((li) => li.closest('.internal-embed') === sectionEl.closest('.internal-embed'));
+    const starts = items.map((li) => lineStart + Number(li.dataset.line));
+    const valid = items.length && starts[0] === lineStart &&
+      starts.every((n, i) => Number.isInteger(n) && n <= lineEnd && (!i || n > starts[i - 1]));
+    if (!valid) return whole;
+    return items.map((el, i) => ({ from: starts[i], to: starts[i + 1] ?? lineEnd + 1, el,
+      until: [...el.children].find((child) => child.matches('ul, ol')) || null }));
+  }
+  const table = content?.matches('table') ? content : null;
+  // Every row is one line, after the delimiter line below the header.
+  if (table && table.rows.length === lineEnd - lineStart) {
+    return [...table.rows].map((el, i) => ({ from: lineStart + (i && i + 1), to: lineStart + (i ? i + 2 : 1), el, until: null }));
+  }
+  return whole;
+}
+
+// Where a block sits in the window, without a nested list, or null while
+// Obsidian keeps its section detached or a fold hides it.
+function blockRect({ el, until }) {
+  const { top, bottom, width, height } = el.getBoundingClientRect();
+  if (!height) return null;
+  const nested = until?.getBoundingClientRect();
+  return { top, bottom: nested?.height ? nested.top : bottom, width };
+}
+
+// Tracks one rendered section for as long as Obsidian keeps it.
+class ReadingSection extends MarkdownRenderChild {
+  constructor(el, context, marks) {
+    super(el);
+    this.context = context;
+    this.marks = marks;
+    this.items = []; // { block, mark, previous, continues }
+    this.overlay = null;
+    this.key = '';
+  }
+
+  onload() { this.marks.track(this); }
+  onunload() { this.marks.untrack(this); }
+
+  // Draws the marks in one layer over the section, leaving its content alone.
+  draw(items, base) {
+    this.items = items;
+    this.base = base;
+    const key = JSON.stringify([base?.mode, items.map(({ mark, previous, continues }) => [mark.bar, mark.above, mark.below, !!previous, continues])]);
+    if (!items.length) return this.clear();
+    if (this.overlay && this.key === key) return this.place();
+    this.clear();
+    this.items = items;
+    this.key = key;
+    this.containerEl.addClass('worktree-has-marks');
+    // First, because Obsidian and themes style a section's last child.
+    this.overlay = this.containerEl.createDiv({ cls: 'worktree-reading-marks', attr: { 'aria-hidden': 'true' }, prepend: true });
+    // Tables, callouts and code have their own edges, so their tint stays inside.
+    const boxed = !!sectionContent(this.containerEl)?.matches('table, pre, .callout');
+    items.forEach(({ mark, previous, continues }, i) => {
+      const row = this.overlay.createDiv({ cls: 'worktree-reading-mark' });
+      row.toggleClass('is-boxed', boxed);
+      if (mark.bar && base.mode === 'highlight') row.createDiv({ cls: `worktree-reading-tint is-${mark.bar}` });
+      const markEl = diffMarkEl({ ...mark, start: !previous, end: !continues });
+      row.appendChild(markEl);
+      markEl.addEventListener('mouseenter', () => this.marks.hover(this, i, markEl));
+      markEl.addEventListener('mouseleave', () => this.marks.popover.hide(this));
+    });
+    this.marks.resizes.observe(this.containerEl); // Places the marks once the section has a size.
+    this.place();
+  }
+
+  // Obsidian detaches sections far from the viewport, and folding hides items.
+  place() {
+    if (!this.overlay) return;
+    const section = this.containerEl.getBoundingClientRect();
+    if (!section.height) return;
+    this.items.forEach(({ block, previous }, i) => {
+      const row = this.overlay.children[i];
+      const rect = blockRect(block);
+      row.toggleClass('is-hidden', !rect);
+      if (!rect) return;
+      row.style.top = `${rect.top - section.top}px`;
+      row.style.height = `${rect.bottom - rect.top}px`;
+      // A table can be narrower than the text, or wider and scroll sideways.
+      if (block.el.matches('tr')) row.style.width = `${rect.width}px`;
+      // One change across several blocks gets one unbroken bar.
+      const before = previous && blockRect(previous);
+      if (before) row.querySelector('.worktree-diff-bar').style.top = `${Math.min(0, before.bottom - rect.top)}px`;
+    });
+  }
+
+  clear() {
+    this.marks.popover.hide(this);
+    if (!this.overlay) return;
+    this.marks.resizes.unobserve(this.containerEl);
+    this.overlay.remove();
+    this.overlay = null;
+    this.containerEl.removeClass('worktree-has-marks');
+    this.items = [];
+    this.key = '';
+  }
+}
+
+// Change marks for notes open in Reading view. The renderer reports the source
+// lines of each section, so marks follow the same line diff as the editor.
+class ReadingMarks {
+  constructor() {
+    this.documents = new Map(); // docId -> { sections, file, base, diff, timer, cost }
+    this.popover = new DiffPopover();
+    this.byElement = new WeakMap();
+    this.resizes = new ResizeObserver((entries) => {
+      // The next section's bar can reach up to this one.
+      for (const { target } of entries) for (const el of [target, target.nextElementSibling]) this.byElement.get(el)?.place();
+    });
+    this.onScroll = () => this.popover.hide();
+  }
+
+  process(el, context) {
+    // Sections of a reading view know their lines. Other rendered Markdown,
+    // such as a tooltip or this plugin's previews, does not.
+    if (context.docId && context.getSectionInfo(el)) context.addChild(new ReadingSection(el, context, this));
+  }
+
+  document(docId) {
+    if (!this.documents.has(docId)) this.documents.set(docId, { sections: new Set(), file: null, base: null, diff: null, timer: null, cost: 0 });
+    return this.documents.get(docId);
+  }
+
+  track(section) {
+    this.document(section.context.docId).sections.add(section);
+    this.byElement.set(section.containerEl, section);
+    this.schedule(section.context.docId);
+  }
+
+  untrack(section) {
+    section.clear();
+    const { docId } = section.context;
+    const entry = this.documents.get(docId);
+    if (!entry) return;
+    entry.sections.delete(section);
+    // Embeds and closed notes leave nothing behind.
+    if (entry.sections.size || entry.file) this.schedule(docId);
+    else this.forget(docId);
+  }
+
+  forget(docId) {
+    window.clearTimeout(this.documents.get(docId)?.timer);
+    this.documents.delete(docId);
+  }
+
+  // Long notes render in batches. Waiting ten times as long as the last draw
+  // took marks the first screen at once and keeps drawing a small share of
+  // the work.
+  schedule(docId) {
+    const entry = this.documents.get(docId);
+    if (entry.timer) return;
+    entry.timer = window.setTimeout(() => {
+      entry.timer = null;
+      const start = performance.now();
+      this.draw(entry);
+      entry.cost = performance.now() - start;
+    }, Math.min(20 + 10 * entry.cost, 1000));
+  }
+
+  // `views` lists the open notes: Map of docId -> { file, base }.
+  setBases(views) {
+    for (const [docId, { file, base }] of views) {
+      const entry = this.document(docId);
+      if (entry.file === file && entry.base === base) continue;
+      window.clearTimeout(entry.timer); // Show a new note, base or setting now.
+      Object.assign(entry, { file, base, timer: null, cost: 0 });
+      this.schedule(docId);
+    }
+    for (const [docId, entry] of this.documents) {
+      if (views.has(docId) || !entry.file) continue;
+      Object.assign(entry, { file: null, base: null });
+      if (entry.sections.size) this.schedule(docId);
+      else this.forget(docId);
+    }
+  }
+
+  draw(entry) {
+    const found = [];
+    for (const section of entry.sections) {
+      const info = entry.base && section.context.sourcePath === entry.file ? section.context.getSectionInfo(section.containerEl) : null;
+      if (info) found.push({ section, info });
+      else section.clear();
+    }
+    if (!found.length) return;
+    const { base } = entry;
+    const { text } = found[0].info;
+    if (entry.diff?.text !== text || entry.diff.baseText !== base.text) {
+      const lines = splitLines(text);
+      const hunks = diffHunks(base.text, text);
+      entry.diff = { text, baseText: base.text, lines, hunks, highlights: highlightHunks(hunks, lines) };
+    }
+    const { lines, hunks, highlights } = entry.diff;
+    const blocks = found.flatMap(({ section, info }) => sectionBlocks(section.containerEl, info, lines.length).map((block) => ({ ...block, section })))
+      .sort((a, b) => a.from - b.from);
+    const marks = blockMarks(blocks, hunks, highlights, lines);
+    const items = new Map(found.map(({ section }) => [section, []]));
+    const joined = (i) => !!marks[i - 1]?.bar && !!marks[i]?.bar && marks[i].hunks.some((hunk) => marks[i - 1].hunks.includes(hunk));
+    marks.forEach((mark, i) => {
+      if (!mark.hunks.length) return;
+      items.get(blocks[i].section).push({ block: blocks[i], mark, previous: joined(i) ? blocks[i - 1] : null, continues: joined(i + 1) });
+    });
+    for (const [section, list] of items) section.draw(list, base);
+  }
+
+  hover(section, i, markEl) {
+    const { mark } = section.items[i];
+    const rect = markEl.getBoundingClientRect();
+    const doc = markEl.ownerDocument;
+    this.popover.show(section, mark.hunks, section.base, { top: rect.top, bottom: rect.bottom, left: rect.right + 12, doc });
+    // Scrolling moves the marks out from under a fixed popover.
+    doc.addEventListener('scroll', this.onScroll, { capture: true, passive: true, once: true });
+  }
+
+  destroy() {
+    for (const [docId, entry] of [...this.documents]) {
+      for (const section of entry.sections) section.clear();
+      this.forget(docId);
+    }
+    this.resizes.disconnect();
+  }
 }
 
 const ICON_ID = 'worktree-switcher';
@@ -1595,7 +1888,7 @@ class WorktreeSettingTab extends PluginSettingTab {
     lineSetting('subtitle', 'Worktree subtitle',
       'Grey line under each worktree\'s title. Hover either line to see the folder path.', SUBTITLE_MODES);
     new Setting(this.containerEl)
-      .setName('Changes in the editor')
+      .setName('Changes in notes')
       .setDesc('Mark lines added or changed since this worktree\'s branch split from main. In the main checkout, marks show changes since the last commit. Hover a mark to see the earlier text.')
       .addDropdown((dropdown) => dropdown.addOptions(EDITOR_DIFF_MODES).setValue(this.plugin.settings.editorDiff).onChange(async (value) => {
         this.plugin.settings.editorDiff = value;
@@ -1669,6 +1962,12 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
     this.diffBlobIds = new Map(); // `${commit}:${path}` -> blob id, or null when absent
     this.diffErrors = new Set(); // base lookup failures already logged
     this.registerEditorExtension(editorDiffExtension());
+    this.readingMarks = new ReadingMarks();
+    this.registerMarkdownPostProcessor((el, context) => this.readingMarks.process(el, context));
+    // Notes already in Reading view were rendered without the processor.
+    this.app.workspace.iterateAllLeaves(({ view }) => {
+      if (view.getViewType?.() === 'markdown' && view.getMode?.() === 'preview') view.previewMode.rerender(true);
+    });
     for (const event of ['file-open', 'layout-change']) {
       this.registerEvent(this.app.workspace.on(event, () => this.scheduleEditorDiffs()));
     }
@@ -1716,6 +2015,7 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
     this.unloaded = true;
     this.store.stop();
     if (this.editorDiffTimer) window.clearTimeout(this.editorDiffTimer);
+    this.readingMarks?.destroy();
   }
 
   scheduleEditorDiffs() {
@@ -1727,7 +2027,7 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
     }, 50);
   }
 
-  // Sends each open Markdown editor the text its note had at the diff base.
+  // Sends each open note's editor and Reading view the text it had at the diff base.
   async refreshEditorDiffs() {
     if (this.switching) return; // The switch schedules a refresh when it ends.
     const generation = this.editorDiffGeneration = (this.editorDiffGeneration || 0) + 1;
@@ -1736,6 +2036,7 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       const view = leaf.view;
       if (view.getViewType?.() === 'markdown' && view.file && view.editor?.cm) editors.push(view);
     });
+    const reading = new Map(); // docId -> { file, base }
     for (const view of editors) {
       // The view can show another note, or another worktree, once Git answers.
       const file = view.file?.path;
@@ -1757,10 +2058,12 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       }
       if (generation !== this.editorDiffGeneration || this.unloaded || this.switching) return;
       if (view.file?.path !== file || view.editor?.cm !== cm) continue;
+      if (view.previewMode?.docId) reading.set(view.previewMode.docId, { file, base });
       const current = cm.state.field(diffField, false);
       if (current === undefined) continue;
       if ((current.base?.key ?? null) !== (base?.key ?? null)) cm.dispatch({ effects: setDiffBase.of(base) });
     }
+    this.readingMarks.setBases(reading);
   }
 
   // `previous` is the editor's current base, reused when nothing changed so
