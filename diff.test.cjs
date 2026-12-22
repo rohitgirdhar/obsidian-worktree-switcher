@@ -120,6 +120,9 @@ test('removed text marks the rendered block after it, or the last one', () => {
 test('changes that render nothing are left out, and bad block lines are rejected', () => {
   // Line 2 is a comment, which has no rendered block.
   assert.deepEqual(marksFor('a\n\nb\n', 'a\n\n%% note %%\n\nb\n', [[0, 1], [4, 5]]), ['', '']);
+  // Neither does an edited comment or a table's alignment row.
+  assert.deepEqual(marksFor('a\n\n%% old %%\n\nb\n', 'a\n\n%% new %%\n\nb\n', [[0, 1], [4, 5]]), ['', '']);
+  assert.deepEqual(marksFor('|a|\n|-|\n|1|\n', '|a|\n|:-|\n|1|\n', [[0, 1], [2, 3]]), ['', '']);
   assert.throws(() => marksFor('a\n', 'a\nb\n', [[0, 2], [1, 2]]), /ordered, separate/);
   assert.throws(() => marksFor('a\n', 'a\n', [[0, 2]]), /inside the note/);
 });

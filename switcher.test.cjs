@@ -257,6 +257,7 @@ function pluginModule(overrides = {}) {
       document: { body: { addClass() {}, removeClass() {} } },
       window: overrides.window,
       ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
     });
   return module.exports;
 }

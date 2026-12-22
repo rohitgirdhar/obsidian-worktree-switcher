@@ -651,9 +651,10 @@ function blockMarks(blocks, hunks, highlights, newLines) {
       marks[i].hunks.push(hunk);
       shown = true;
     });
-    // Mark removed text at the block after it. New text that renders nothing,
-    // such as a comment, has no block to mark.
-    if (shown || hunk.kind === 'add' || !blocks.length) continue;
+    // Mark removed text at the block after it. New or edited text that renders
+    // nothing, such as a comment or a table's alignment row, has no block.
+    const written = newLines.slice(hunk.from, hunk.to).some((line) => line.trim());
+    if (shown || hunk.kind === 'add' || written || !blocks.length) continue;
     const next = blocks.findIndex((block) => block.to > hunk.from);
     const mark = marks[next === -1 ? blocks.length - 1 : next];
     if (next === -1) mark.below = true;
@@ -947,6 +948,15 @@ function sectionContent(sectionEl) {
   return [...sectionEl.children].find((child) => !child.matches('.worktree-reading-marks'));
 }
 
+// Whether a list item has text of its own after a nested list. Obsidian reports
+// only where items start, so that text can't be told from the nested items'.
+function continuesAfterList(li) {
+  const nodes = [...li.childNodes];
+  const isList = (node) => node.nodeType === 1 && node.matches('ul, ol');
+  const first = nodes.findIndex(isList);
+  return first !== -1 && nodes.slice(first).some((node) => !isList(node) && node.textContent.trim());
+}
+
 // The blocks of a rendered section that carry their own mark: each item of a
 // list, each row of a table, or the section as a whole. `el` is what the mark
 // sits beside, up to `until` when a nested list follows an item's own text.
@@ -963,8 +973,16 @@ function sectionBlocks(sectionEl, { lineStart, lineEnd }, lineCount) {
     const valid = items.length && starts[0] === lineStart &&
       starts.every((n, i) => Number.isInteger(n) && n <= lineEnd && (!i || n > starts[i - 1]));
     if (!valid) return whole;
-    return items.map((el, i) => ({ from: starts[i], to: starts[i + 1] ?? lineEnd + 1, el,
-      until: [...el.children].find((child) => child.matches('ul, ol')) || null }));
+    const blocks = [];
+    items.forEach((el, i) => {
+      const last = blocks[blocks.length - 1];
+      const to = starts[i + 1] ?? lineEnd + 1;
+      // An item with text after its nested list shares one mark with that list.
+      if (last && !last.until && last.el.contains(el)) last.to = to;
+      else blocks.push({ from: starts[i], to, el,
+        until: continuesAfterList(el) ? null : [...el.children].find((child) => child.matches('ul, ol')) || null });
+    });
+    return blocks;
   }
   const table = content?.matches('table') ? content : null;
   // Every row is one line, after the delimiter line below the header.
@@ -1068,7 +1086,22 @@ class ReadingMarks {
       // The next section's bar can reach up to this one.
       for (const { target } of entries) for (const el of [target, target.nextElementSibling]) this.byElement.get(el)?.place();
     });
+    // Obsidian moves the sections it already rendered when an edit only
+    // reorders them, which tracks no new section.
+    this.moves = new MutationObserver(() => {
+      for (const [docId, entry] of this.documents) if (this.isStale(entry)) this.schedule(docId);
+    });
     this.onScroll = () => this.popover.hide();
+  }
+
+  // Whether the note was rendered with other text since the last diff.
+  isStale({ diff, sections }) {
+    if (!diff) return false;
+    for (const { context, containerEl } of sections) {
+      const info = context.getSectionInfo(containerEl);
+      if (info) return info.text !== diff.text;
+    }
+    return false;
   }
 
   process(el, context) {
@@ -1118,9 +1151,12 @@ class ReadingMarks {
     }, Math.min(20 + 10 * entry.cost, 1000));
   }
 
-  // `views` lists the open notes: Map of docId -> { file, base }.
+  // `views` lists the open notes: Map of docId -> { file, base, el }.
   setBases(views) {
-    for (const [docId, { file, base }] of views) {
+    this.moves.disconnect();
+    for (const [docId, { file, base, el }] of views) {
+      const sizer = el.querySelector('.markdown-preview-sizer');
+      if (sizer) this.moves.observe(sizer, { childList: true });
       const entry = this.document(docId);
       if (entry.file === file && entry.base === base) continue;
       window.clearTimeout(entry.timer); // Show a new note, base or setting now.
@@ -1145,10 +1181,12 @@ class ReadingMarks {
     if (!found.length) return;
     const { base } = entry;
     const { text } = found[0].info;
-    if (entry.diff?.text !== text || entry.diff.baseText !== base.text) {
+    if (entry.diff?.text !== text || entry.diff.base !== base) {
+      // An open popover would describe changes that are gone.
+      if (entry.sections.has(this.popover.owner)) this.popover.hide();
       const lines = splitLines(text);
       const hunks = diffHunks(base.text, text);
-      entry.diff = { text, baseText: base.text, lines, hunks, highlights: highlightHunks(hunks, lines) };
+      entry.diff = { text, base, lines, hunks, highlights: highlightHunks(hunks, lines) };
     }
     const { lines, hunks, highlights } = entry.diff;
     const blocks = found.flatMap(({ section, info }) => sectionBlocks(section.containerEl, info, lines.length).map((block) => ({ ...block, section })))
@@ -1178,6 +1216,7 @@ class ReadingMarks {
       this.forget(docId);
     }
     this.resizes.disconnect();
+    this.moves.disconnect();
   }
 }
 
@@ -2036,7 +2075,7 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       const view = leaf.view;
       if (view.getViewType?.() === 'markdown' && view.file && view.editor?.cm) editors.push(view);
     });
-    const reading = new Map(); // docId -> { file, base }
+    const reading = new Map(); // docId -> { file, base, el }
     for (const view of editors) {
       // The view can show another note, or another worktree, once Git answers.
       const file = view.file?.path;
@@ -2058,7 +2097,7 @@ module.exports = class WorktreeSwitcherPlugin extends Plugin {
       }
       if (generation !== this.editorDiffGeneration || this.unloaded || this.switching) return;
       if (view.file?.path !== file || view.editor?.cm !== cm) continue;
-      if (view.previewMode?.docId) reading.set(view.previewMode.docId, { file, base });
+      if (view.previewMode?.docId) reading.set(view.previewMode.docId, { file, base, el: view.previewMode.containerEl });
       const current = cm.state.field(diffField, false);
       if (current === undefined) continue;
       if ((current.base?.key ?? null) !== (base?.key ?? null)) cm.dispatch({ effects: setDiffBase.of(base) });
