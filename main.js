@@ -690,7 +690,7 @@ const { StateField, StateEffect, RangeSet } = require('@codemirror/state');
 const { EditorView, Decoration, ViewPlugin, GutterMarker, gutter } = require('@codemirror/view');
 
 const EDITOR_DIFF_MODES = {
-  highlight: 'Marks and text highlights',
+  highlight: 'Marks, plus text highlights while editing',
   gutter: 'Marks only',
   off: 'Off',
 };
@@ -1021,7 +1021,7 @@ class ReadingSection extends MarkdownRenderChild {
   draw(items, base) {
     this.items = items;
     this.base = base;
-    const key = JSON.stringify([base?.mode, items.map(({ mark, previous, continues }) => [mark.bar, mark.above, mark.below, !!previous, continues])]);
+    const key = JSON.stringify(items.map(({ mark, previous, continues }) => [mark.bar, mark.above, mark.below, !!previous, continues]));
     if (!items.length) return this.clear();
     if (this.overlay && this.key === key) return this.place();
     this.clear();
@@ -1030,12 +1030,8 @@ class ReadingSection extends MarkdownRenderChild {
     this.containerEl.addClass('worktree-has-marks');
     // First, because Obsidian and themes style a section's last child.
     this.overlay = this.containerEl.createDiv({ cls: 'worktree-reading-marks', attr: { 'aria-hidden': 'true' }, prepend: true });
-    // Tables, callouts and code have their own edges, so their tint stays inside.
-    const boxed = !!sectionContent(this.containerEl)?.matches('table, pre, .callout');
     items.forEach(({ mark, previous, continues }, i) => {
       const row = this.overlay.createDiv({ cls: 'worktree-reading-mark' });
-      row.toggleClass('is-boxed', boxed);
-      if (mark.bar && base.mode === 'highlight') row.createDiv({ cls: `worktree-reading-tint is-${mark.bar}` });
       const markEl = diffMarkEl({ ...mark, start: !previous, end: !continues });
       row.appendChild(markEl);
       markEl.addEventListener('mouseenter', () => this.marks.hover(this, i, markEl));

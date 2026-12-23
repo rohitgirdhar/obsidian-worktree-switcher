@@ -5,7 +5,7 @@
 Switch Obsidian's notes and file tree between Git worktrees in the same window.
 Inspect changed files, read diffs, and preview Markdown.
 
-[Download 0.0.11](https://github.com/rohitgirdhar/obsidian-worktree-switcher/releases/tag/0.0.11)
+[Download 0.0.12](https://github.com/rohitgirdhar/obsidian-worktree-switcher/releases/tag/0.0.12)
 
 ![Animated demo: create a worktree, edit hello.md, and switch Obsidian in the same window](assets/demo.gif)
 
@@ -98,15 +98,16 @@ the main checkout, marks compare with the last commit.
 
 ![Reading view marks new and edited paragraphs, list items and table rows](assets/reading-view-marks.gif)
 
-Reading view shows the same marks beside each paragraph, heading, list item,
-table row, callout and code block. It doesn't highlight single words, so hover
-an edited block to see the earlier text. Edited properties and footnotes, and
-notes embedded in other notes, get no marks. A list item with more content below
-its nested list shares one mark with that list.
+Reading view shows the same bars and notches beside each paragraph, heading,
+list item, table row, callout and code block. It leaves the text itself without
+tints or highlights, so hover an edited block to see the earlier text. Edited
+properties and footnotes, and notes embedded in other notes, get no marks. A
+list item with more content below its nested list shares one mark with that
+list.
 
 A note renamed on the branch shows as new, because marks compare the same path
-in main. Set **Changes in notes** in plugin settings to show marks without
-tints or turn them off.
+in main. Set **Changes in notes** in plugin settings to turn off the editor's
+text highlights or all marks.
 
 ## Deleted worktrees and compatibility
 
