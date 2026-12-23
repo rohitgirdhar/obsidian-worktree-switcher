@@ -3,8 +3,8 @@
 ## 0.0.12, 2026-12-23
 
 Reading view no longer tints new and edited text, so notes are easier to read.
-It keeps the green and blue bars and red notches in the margin, and hovering
-one still shows main's text. The editor still has its text highlights.
+It keeps the green and blue bars and red notches in the margin. Hover a blue bar
+or red notch to see main's text. The editor still has its text highlights.
 
 ## 0.0.11, 2026-12-22
 

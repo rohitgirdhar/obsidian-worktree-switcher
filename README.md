@@ -100,10 +100,10 @@ the main checkout, marks compare with the last commit.
 
 Reading view shows the same bars and notches beside each paragraph, heading,
 list item, table row, callout and code block. It leaves the text itself without
-tints or highlights, so hover an edited block to see the earlier text. Edited
-properties and footnotes, and notes embedded in other notes, get no marks. A
-list item with more content below its nested list shares one mark with that
-list.
+tints or highlights, so hover the mark beside an edited block to see the earlier
+text. Edited properties and footnotes, and notes embedded in other notes, get no
+marks. A list item with more content below its nested list shares one mark with
+that list.
 
 A note renamed on the branch shows as new, because marks compare the same path
 in main. Set **Changes in notes** in plugin settings to turn off the editor's
