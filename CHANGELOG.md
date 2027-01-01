@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.13, 2026-12-31
+
+Each worktree in the panel has a copy icon. Click it to copy the worktree's
+path, folder name, branch name, full or short commit hash, or last commit
+message. If either label shows the most-changed file, the menu offers that
+file's path too. Details a worktree lacks, such as the branch of a detached
+HEAD, are left out.
+
 ## 0.0.12, 2026-12-23
 
 Reading view no longer tints new and edited text, so notes are easier to read.

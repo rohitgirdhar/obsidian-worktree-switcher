@@ -443,6 +443,22 @@ function worktreeLineHover(row, mode, text) {
   return detail === row.path ? row.path : `${detail}\n${row.path}`;
 }
 
+// What a worktree's copy menu offers: [{ label, value }] with empty details left
+// out, for example the branch of a detached HEAD.
+function worktreeCopyItems(row) {
+  invariant(row && typeof row.path === 'string' && row.path, 'A worktree row needs a path to copy.');
+  const items = [
+    { label: 'Path', value: row.path },
+    { label: 'Folder name', value: path.basename(row.path) },
+    { label: 'Branch name', value: row.branch },
+    { label: 'Commit hash', value: row.head },
+    { label: 'Short commit hash', value: row.head?.slice(0, 8) },
+    { label: 'Last commit message', value: row.commitSubject },
+    { label: 'Most-changed file', value: row.largestChange?.path },
+  ];
+  return items.filter(item => typeof item.value === 'string' && item.value.length > 0);
+}
+
 // ---------------- editor change highlights ----------------
 
 // Above this many edits a region counts as rewritten as a whole, which bounds
@@ -678,14 +694,14 @@ if (!obsidian) {
     diffSequences, diffWords, diffHunks, lineHighlights, highlightHunks, blockMarks, splitLines,
     git, parseNameStatus, parseStatusZ, unionChanges, readWorktreeFile,
     resolveWorktreeVault, isHiddenPath, preserveDeletedWorktreeBuffers,
-    scanWorktreeVault, rebaseWorktreeVault, worktreeLine, worktreeTitle, parseNumstat, largestChange,
+    scanWorktreeVault, rebaseWorktreeVault, worktreeLine, worktreeTitle, worktreeCopyItems, parseNumstat, largestChange,
   };
   return;
 }
 
 // ---------------- Obsidian layer ----------------
 
-const { Plugin, ItemView, PluginSettingTab, Setting, SuggestModal, Events, MarkdownRenderer, MarkdownRenderChild, Notice, setIcon, addIcon } = obsidian;
+const { Plugin, ItemView, PluginSettingTab, Setting, SuggestModal, Events, MarkdownRenderer, MarkdownRenderChild, Menu, Notice, setIcon, addIcon } = obsidian;
 const { StateField, StateEffect, RangeSet } = require('@codemirror/state');
 const { EditorView, Decoration, ViewPlugin, GutterMarker, gutter } = require('@codemirror/view');
 
@@ -1693,6 +1709,32 @@ class WorktreeView extends ItemView {
       }
     }
     const actions = rowEl.createDiv({ cls: 'worktree-view-actions' });
+    const copyBtn = actions.createEl('button', { cls: 'clickable-icon worktree-icon-button worktree-copy-button' });
+    setIcon(copyBtn, 'copy');
+    copyBtn.setAttribute('aria-label', `Copy details of ${label} worktree`);
+    copyBtn.setAttribute('title', copyBtn.getAttribute('aria-label'));
+    copyBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      // Read the latest row so the menu shows the current commit and changes.
+      const fresh = this.plugin.store.state?.worktrees.find((r) => r.path === row.path) || row;
+      const menu = new Menu();
+      for (const item of worktreeCopyItems(fresh)) {
+        menu.addItem((menuItem) => menuItem
+          .setTitle(`Copy ${item.label.toLowerCase()}`)
+          .setIcon('copy')
+          .onClick(async () => {
+            try {
+              await navigator.clipboard.writeText(item.value);
+              new Notice(`Copied ${item.label.toLowerCase()}: ${item.value}`);
+            } catch (e) {
+              new Notice(`Cannot copy ${item.label.toLowerCase()}: ${e.message}`);
+            }
+          }));
+      }
+      // Anchor to the button so keyboard activation places the menu too.
+      const rect = copyBtn.getBoundingClientRect();
+      menu.showAtPosition({ x: rect.left, y: rect.bottom });
+    };
     if (!row.bare) {
       const switchBtn = actions.createEl('button', { cls: 'clickable-icon worktree-icon-button worktree-switch-button' });
       setIcon(switchBtn, isCurrent ? 'check' : 'arrow-right-left');

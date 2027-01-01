@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { resolveWorktreeVault, isHiddenPath, scanWorktreeVault, rebaseWorktreeVault, preserveDeletedWorktreeBuffers, worktreeLine, worktreeTitle, parseNumstat, largestChange } = require('./main.js');
+const { resolveWorktreeVault, isHiddenPath, scanWorktreeVault, rebaseWorktreeVault, preserveDeletedWorktreeBuffers, worktreeLine, worktreeTitle, worktreeCopyItems, parseNumstat, largestChange } = require('./main.js');
 
 function fixture(t) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'obsidian-worktree-switch-')));
@@ -242,6 +242,8 @@ function pluginModule(overrides = {}) {
   shim.setIcon = () => {};
   if (overrides.SuggestModal) shim.SuggestModal = overrides.SuggestModal;
   if (overrides.Setting) shim.Setting = overrides.Setting;
+  if (overrides.Menu) shim.Menu = overrides.Menu;
+  if (overrides.Notice) shim.Notice = overrides.Notice;
   // Obsidian supplies CodeMirror at runtime; these tests never build an editor.
   const stub = () => ({});
   const codemirror = {
@@ -256,6 +258,7 @@ function pluginModule(overrides = {}) {
       require: name => name === 'obsidian' ? shim : name.startsWith('@codemirror/') ? codemirror : overrides[name] || require(name), module, console,
       document: { body: { addClass() {}, removeClass() {} } },
       window: overrides.window,
+      navigator: overrides.navigator,
       ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
       MutationObserver: class { observe() {} disconnect() {} },
     });
@@ -906,6 +909,95 @@ test('worktree title and subtitle show the chosen detail and reject unknown sett
   const bare = { path: '/repos/project.git', bare: true };
   assert.equal(worktreeTitle(bare, 'folder'), 'project.git', 'bare rows follow the title setting');
   assert.equal(worktreeTitle(bare, 'commit'), '(bare)');
+});
+
+test('copy menu lists each worktree detail and skips empty ones', () => {
+  const row = { path: '/repos/.worktrees/t3-0e86b2b1', branch: 't3/label', head: 'abcdef0123456789', commitSubject: 'Show branch labels',
+    largestChange: { status: 'M', path: 'Papers/Big note.md', lines: 40 } };
+  assert.deepEqual(worktreeCopyItems(row).map(item => [item.label, item.value]), [
+    ['Path', '/repos/.worktrees/t3-0e86b2b1'],
+    ['Folder name', 't3-0e86b2b1'],
+    ['Branch name', 't3/label'],
+    ['Commit hash', 'abcdef0123456789'],
+    ['Short commit hash', 'abcdef01'],
+    ['Last commit message', 'Show branch labels'],
+    ['Most-changed file', 'Papers/Big note.md'],
+  ]);
+  const detached = { path: '/repos/main', head: 'abcdef0123456789', commitSubject: '', largestChange: null };
+  assert.deepEqual(worktreeCopyItems(detached).map(item => item.label),
+    ['Path', 'Folder name', 'Commit hash', 'Short commit hash']);
+  assert.deepEqual(worktreeCopyItems({ path: '/repos/project.git', bare: true }).map(item => item.label), ['Path', 'Folder name']);
+  assert.throws(() => worktreeCopyItems({ branch: 'main' }), /needs a path/);
+});
+
+test('each panel row opens a copy menu that writes the chosen detail to the clipboard', async () => {
+  const menus = [];
+  class Menu {
+    constructor() { this.items = []; menus.push(this); }
+    addItem(build) {
+      const item = { setTitle(t) { this.title = t; return this; }, setIcon() { return this; }, onClick(fn) { this.run = fn; return this; } };
+      build(item);
+      this.items.push(item);
+      return this;
+    }
+    showAtPosition(position) { this.position = position; }
+  }
+  const notices = [];
+  class Notice { constructor(text) { notices.push(text); } hide() {} }
+  const copied = [];
+  const navigator = { clipboard: { writeText: async (text) => { copied.push(text); } } };
+  const { View } = pluginModule({ Menu, Notice, navigator });
+  const rows = [
+    { path: '/repo/main', branch: 'main', head: '1111111122222222', isMain: true, changes: [] },
+    { path: '/repo/topic', branch: 'feature', head: '3333333344444444', commitSubject: 'Edit notes', changes: [] },
+  ];
+  const plugin = { store: { state: { repo: '/repo', worktrees: rows } }, currentWorktreePath: rows[0].path,
+    settings: { title: 'branch', subtitle: 'path' } };
+  const view = new View(null, plugin);
+  const element = () => ({
+    value: '', children: [], classes: [],
+    createEl(tag, options) {
+      const child = element();
+      child.textContent = options?.text;
+      child.classes = (options?.cls || '').split(' ');
+      child.value = options?.value || '';
+      this.children.push(child);
+      return child;
+    },
+    createDiv(options) { return this.createEl('div', options); },
+    createSpan(options) { return this.createEl('span', options); },
+    setText(text) { this.textContent = text; },
+    setAttribute(name, value) { this[name] = value; },
+    getAttribute(name) { return this[name]; },
+    getBoundingClientRect() { return { left: 10, bottom: 20 }; },
+    empty() { this.children = []; },
+    hide() {}, appendChild() {}, addClass() {}, toggleClass() {},
+  });
+  view.contentEl = element();
+  view.renderShell();
+  view.renderRows(null);
+  const find = (el, cls) => el.classes.includes(cls) ? el : el.children.map(c => find(c, cls)).find(Boolean);
+  const topic = view.rowEls.get(rows[1].path).rowEl;
+  const copyBtn = find(topic, 'worktree-copy-button');
+  assert.ok(copyBtn, 'the row has a copy button');
+  assert.equal(copyBtn['aria-label'], 'Copy details of feature worktree');
+  // The menu reads the latest row, not the one the button was built with.
+  rows[1] = { ...rows[1], head: '5555555566666666' };
+  let propagated = true;
+  copyBtn.onclick({ stopPropagation() { propagated = false; } });
+  assert.equal(propagated, false, 'copying does not expand the row');
+  assert.equal(menus.length, 1);
+  assert.deepEqual({ ...menus[0].position }, { x: 10, y: 20 });
+  assert.deepEqual(menus[0].items.map(item => item.title), ['Copy path', 'Copy folder name', 'Copy branch name',
+    'Copy commit hash', 'Copy short commit hash', 'Copy last commit message']);
+  await menus[0].items[2].run();
+  await menus[0].items[3].run();
+  assert.deepEqual(copied, ['feature', '5555555566666666']);
+  assert.equal(notices.at(-1), 'Copied commit hash: 5555555566666666');
+  navigator.clipboard.writeText = async () => { throw new Error('denied'); };
+  await menus[0].items[0].run();
+  assert.equal(notices.at(-1), 'Cannot copy path: denied');
+  assert.ok(find(view.rowEls.get(rows[0].path).rowEl, 'worktree-copy-button'), 'the current worktree can be copied too');
 });
 
 test('panel search keeps the selector, filter and expanded rows intact across refreshes', () => {

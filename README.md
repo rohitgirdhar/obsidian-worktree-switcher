@@ -5,7 +5,7 @@
 Switch Obsidian's notes and file tree between Git worktrees in the same window.
 Inspect changed files, read diffs, and preview Markdown.
 
-[Download 0.0.12](https://github.com/rohitgirdhar/obsidian-worktree-switcher/releases/tag/0.0.12)
+[Download 0.0.13](https://github.com/rohitgirdhar/obsidian-worktree-switcher/releases/tag/0.0.13)
 
 ![Animated demo: create a worktree, edit hello.md, and switch Obsidian in the same window](assets/demo.gif)
 
@@ -40,6 +40,9 @@ Each worktree must contain the vault at the same relative path.
 Open **Worktree Switcher: Switch Worktrees** from the command palette, or click
 the Worktree Switcher ribbon icon. Click a worktree's two-arrow icon to switch; a check
 marks the current worktree. The panel picker and status-bar picker also switch.
+Click a worktree's copy icon to copy its path, folder name, branch name, commit
+hash or last commit message. If either label shows the most-changed file, the
+menu offers that file's path too.
 Expand a row to open its changed-file diff or Markdown preview.
 
 Type in **Search worktrees** to filter the panel by branch, folder path, or last
