@@ -943,7 +943,8 @@ test('each panel row opens a copy menu that writes the chosen detail to the clip
     showAtPosition(position) { this.position = position; }
   }
   const notices = [];
-  class Notice { constructor(text) { notices.push(text); } hide() {} }
+  const hidden = [];
+  class Notice { constructor(text) { this.text = text; notices.push(text); } hide() { hidden.push(this.text); } }
   const copied = [];
   const navigator = { clipboard: { writeText: async (text) => { copied.push(text); } } };
   const { View } = pluginModule({ Menu, Notice, navigator });
@@ -994,6 +995,7 @@ test('each panel row opens a copy menu that writes the chosen detail to the clip
   await menus[0].items[3].run();
   assert.deepEqual(copied, ['feature', '5555555566666666']);
   assert.equal(notices.at(-1), 'Copied commit hash: 5555555566666666');
+  assert.deepEqual(hidden, ['Copied branch name: feature'], 'a new copy notice replaces the last one');
   navigator.clipboard.writeText = async () => { throw new Error('denied'); };
   await menus[0].items[0].run();
   assert.equal(notices.at(-1), 'Cannot copy path: denied');

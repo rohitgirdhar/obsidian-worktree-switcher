@@ -1723,12 +1723,13 @@ class WorktreeView extends ItemView {
           .setTitle(`Copy ${item.label.toLowerCase()}`)
           .setIcon('copy')
           .onClick(async () => {
-            try {
-              await navigator.clipboard.writeText(item.value);
-              new Notice(`Copied ${item.label.toLowerCase()}: ${item.value}`);
-            } catch (e) {
-              new Notice(`Cannot copy ${item.label.toLowerCase()}: ${e.message}`);
-            }
+            let message = `Copied ${item.label.toLowerCase()}: ${item.value}`;
+            try { await navigator.clipboard.writeText(item.value); }
+            catch (e) { message = `Cannot copy ${item.label.toLowerCase()}: ${e.message}`; }
+            // Notices stack over the right sidebar, so repeated copies would
+            // cover the copy buttons. Keep only the latest one.
+            this.copyNotice?.hide();
+            this.copyNotice = new Notice(message);
           }));
       }
       // Anchor to the button so keyboard activation places the menu too.
